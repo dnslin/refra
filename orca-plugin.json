@@ -3,7 +3,20 @@
   "id": "refra",
   "name": "Refra",
   "version": "0.1.0",
-  "description": "应用级Refra会议、独立提案、交叉讨论与定向追问。",
+  "description": "让原终端Agent主持多席位讨论，在Orca侧栏查看独立提案、交叉评审与引用追问。",
+  "repository": "https://github.com/dnslin/refra",
+  "homepage": "https://github.com/dnslin/refra",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "cover": {
+    "path": "media/cover.png",
+    "alt": "Refra封面，包含空会议准备页的既有真实原生截图，工作区名称已遮挡"
+  },
+  "screenshots": [{
+    "path": "media/screens.png",
+    "alt": "Refra的首次启用提示和空会议准备页，来自既有真实原生截图，工作区名称已遮挡",
+    "caption": "首次启用与会议准备（既有真实原生截图组合，工作区名称已遮挡）"
+  }],
   "engines": { "orca": ">=1.4.272" },
   "execution": "trusted-worker",
   "pluginApi": 1,

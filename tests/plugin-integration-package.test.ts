@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { cp, mkdir, readFile, readdir, rm, symlink, watch, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import test, { after, before } from 'node:test'
+import { crc32 } from 'node:zlib'
 import type { TestContext } from 'node:test'
 import { applicationDirectories, readApplicationRuntime } from '../src/plugin/application-runtime.ts'
 import { deliveryName, publishDelivery, regularDatabase } from '../src/plugin/host-protocol.ts'
@@ -32,6 +33,62 @@ test('package includes only new application entries, relative browser assets and
     assert.ok(resources.some(path => path.endsWith('.js')) && resources.some(path => path.endsWith('.css')))
     for (const path of resources) { assert.ok(path.startsWith('./assets/')); assert.ok((await readFile(join(packaged, path))).length > 0) }
   }
+})
+
+test('package listing ships repository metadata, MIT license and README with its local references', async () => {
+  const manifest = JSON.parse(await readFile(join(packaged, 'orca-plugin.json'), 'utf8'))
+  assert.equal(manifest.repository, 'https://github.com/dnslin/refra')
+  assert.equal(manifest.homepage, manifest.repository)
+  assert.equal(manifest.license, 'MIT')
+  assert.equal(Object.hasOwn(manifest, 'publisher'), false)
+  assert.equal(manifest.execution, 'trusted-worker')
+  for (const name of ['README.md', 'LICENSE']) assert.deepEqual(await readFile(join(packaged, name)), await readFile(join(repo, name)), name)
+  assert.match(await readFile(join(packaged, 'LICENSE'), 'utf8'), /^MIT License\r?\n/)
+  const readme = await readFile(join(packaged, 'README.md'), 'utf8')
+  for (const [, path] of readme.matchAll(/\[[^\]]*\]\(([^)\s#]+)(?:#[^)\s]*)?\)/g)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(path!)) continue
+    assert.ok(!isAbsolute(path!))
+    assert.ok((await readFile(join(packaged, path!))).length > 0, `Missing README reference: ${path}`)
+  }
+})
+
+test('package listing media are complete static PNGs within the frozen asset and Orca limits', async () => {
+  const manifest = JSON.parse(await readFile(join(packaged, 'orca-plugin.json'), 'utf8'))
+  assert.equal(manifest.screenshots.length, 1)
+  const images = [
+    { path: manifest.icon, minWidth: 256, minHeight: 256, maxWidth: 256, maxHeight: 256, maxBytes: 256 * 1024 },
+    { ...manifest.cover, minWidth: 1600, minHeight: 1000, maxWidth: 1600, maxHeight: 1000, maxBytes: 1024 * 1024 },
+    ...manifest.screenshots.map((image: { path: string; alt: string }) => ({ ...image, minWidth: 1280, minHeight: 800, maxWidth: 2560, maxHeight: 1600, maxBytes: 1536 * 1024 })),
+  ]
+  let totalBytes = 0
+  for (const image of images) {
+    assert.ok(!isAbsolute(image.path) && image.path.startsWith('media/') && !image.path.split('/').includes('..'), image.path)
+    if ('alt' in image) assert.ok(typeof image.alt === 'string' && image.alt.trim(), image.path)
+    const bytes = await readFile(join(packaged, image.path))
+    assert.deepEqual(bytes, await readFile(join(repo, image.path)), image.path)
+    assert.ok(bytes.length <= image.maxBytes, image.path)
+    totalBytes += bytes.length
+    assert.deepEqual(bytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), image.path)
+    assert.equal(bytes.toString('ascii', 12, 16), 'IHDR', image.path)
+    assert.equal(bytes.readUInt32BE(8), 13, image.path)
+    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20)
+    assert.ok(width >= image.minWidth && width <= image.maxWidth && height >= image.minHeight && height <= image.maxHeight, `${image.path}: ${width}x${height}`)
+    let offset = 8, lastChunk = '', hasPixels = false
+    while (offset < bytes.length) {
+      assert.ok(offset + 12 <= bytes.length, image.path)
+      const end = offset + 12 + bytes.readUInt32BE(offset)
+      assert.ok(end <= bytes.length, image.path)
+      const chunk = bytes.toString('ascii', offset + 4, offset + 8)
+      assert.notEqual(chunk, 'acTL', `Animated PNG is not listing media: ${image.path}`)
+      assert.equal(crc32(bytes.subarray(offset + 4, end - 4)), bytes.readUInt32BE(end - 4), image.path)
+      if (chunk === 'IDAT') hasPixels = true
+      lastChunk = chunk
+      offset = end
+    }
+    assert.ok(hasPixels, image.path)
+    assert.equal(lastChunk, 'IEND', image.path)
+  }
+  assert.ok(totalBytes <= 8 * 1024 * 1024)
 })
 
 test('packaged installer -> native client -> same Worker new configuration never reads or mutates the old project channel', { timeout: 30_000 }, async t => {
