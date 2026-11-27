@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process'
 import { realpath } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import { promisify } from 'node:util'
 import { record } from './configuration.ts'
 
 export type LocalHostIdentity = {
@@ -18,36 +16,6 @@ export function hasRun(actor: LocalHostIdentity & { runId?: string }): actor is 
 }
 
 export type OrcaQuery = (args: string[]) => Promise<unknown>
-const execute = promisify(execFile)
-
-export async function workerCliVersion(): Promise<string> {
-  const { stdout } = await execute('orca', ['--version'], { timeout: 3000, maxBuffer: 4096 })
-  return stdout.trim()
-}
-
-// Worker lookups use explicit read selectors, never a borrowed orchestration sender.
-export async function queryOrca(args: string[], asCaller = false): Promise<unknown> {
-  const env = { ...process.env }
-  if (!asCaller) {
-    for (const name of Object.keys(env)) if (name.startsWith('ORCA_')) delete env[name]
-  }
-  try {
-    const { stdout } = await execute('orca', [...args, '--environment', 'local', '--json'], {
-      env, timeout: 4000, maxBuffer: 1024 * 1024,
-    })
-    const envelope = record(JSON.parse(stdout))
-    if (envelope?.ok === true) return envelope.result
-    throw new Error('non-success JSON envelope')
-  } catch (error) {
-    const cause = error as NodeJS.ErrnoException & { stdout?: string }
-    let requestId: unknown
-    if (cause.stdout) {
-      try { requestId = record(record(record(JSON.parse(cause.stdout))?.error)?.data)?.orchestrationRequestId } catch { /* no usable CLI receipt */ }
-    }
-    throw Object.assign(new Error(`Orca ${args.slice(0, 2).join(' ')} 查询失败（${cause.code ?? cause.message}）`, { cause: error }),
-      { requestId: typeof requestId === 'string' ? requestId : undefined })
-  }
-}
 
 const hostId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9_:-]{1,160}$/.test(value)
 
