@@ -1,0 +1,109 @@
+import { createHash } from "node:crypto";
+import { open, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { constants } from "node:fs";
+// src/plugin/skill-entry.ts
+var integrationOwner = "local.refra.user-integration";
+var ownerFilename = ".refra-owner.json";
+var integrationFileByteLimit = 65536;
+var object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+var id = (value) => typeof value === "string" && /^[A-Za-z0-9_:-]{1,160}$/.test(value);
+var validProcessId = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
+var contentHash = (text) => createHash("sha256").update(text).digest("hex");
+async function readLocalInstance(query) {
+	const response = await query();
+	const result = object(response) && object(response.result) ? response.result : void 0;
+	const runtime = result && object(result.runtime) ? result.runtime : void 0;
+	const app = result && object(result.app) ? result.app : void 0;
+	const meta = object(response) && object(response._meta) ? response._meta : void 0;
+	if (!object(response) || response.ok !== true || !result || !object(result.target) || result.target.kind !== "local" || !runtime || !id(runtime.runtimeId) || meta?.runtimeId !== runtime.runtimeId || typeof runtime.appVersion !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(runtime.appVersion) || runtime.reachable === false || !app || app.running !== true || !validProcessId(app.pid)) throw new Error("公开 status 未核实同一本机实例；不接受自报 runtimeId 或 verified 标记。");
+	return {
+		runtimeId: runtime.runtimeId,
+		appVersion: runtime.appVersion,
+		appPid: app.pid
+	};
+}
+/** Bounded, no-follow reads shared by the installer and the standalone skill client. */
+async function readOwnedFile(path) {
+	let file;
+	try {
+		file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	} catch (error) {
+		if (error.code === "ENOENT") return void 0;
+		throw error;
+	}
+	try {
+		const before = await file.stat({ bigint: true });
+		if (!before.isFile() || before.size > 65536) throw new Error(`不是最多 ${integrationFileByteLimit} UTF-8 字节的普通接入文件：${path}`);
+		const bytes = Buffer.allocUnsafe(Number(before.size) + 1);
+		let size = 0;
+		while (size < bytes.length) {
+			const { bytesRead } = await file.read(bytes, size, bytes.length - size);
+			if (!bytesRead) break;
+			size += bytesRead;
+		}
+		const after = await file.stat({ bigint: true });
+		if (size !== Number(before.size) || before.mtimeNs !== after.mtimeNs || before.size !== after.size) throw new Error(`读取期间接入文件变化：${path}`);
+		const text = bytes.subarray(0, size).toString("utf8");
+		return {
+			text,
+			sha: contentHash(text),
+			mtime: String(after.mtimeNs),
+			inode: String(after.ino)
+		};
+	} finally {
+		await file.close();
+	}
+}
+function parseOwner(text) {
+	const item = JSON.parse(text);
+	if (!object(item) || item.version !== 2 || item.owner !== "local.refra.user-integration" || !id(item.installationId) || !id(item.profileId) || item.runtimeId !== null && !id(item.runtimeId) || (item.runtimeId === null ? item.appPid !== null : !validProcessId(item.appPid)) || !object(item.files) || Object.keys(item).some((key) => ![
+		"version",
+		"owner",
+		"installationId",
+		"profileId",
+		"runtimeId",
+		"appPid",
+		"files"
+	].includes(key)) || Object.entries(item.files).some(([name, sha]) => ![
+		"application.json",
+		"entry.json",
+		"SKILL.md",
+		"install.json"
+	].includes(name) || typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha))) throw new Error("接入目录没有有效的本组件 owner marker。");
+	return item;
+}
+async function resolveSkillEntry(path, queryStatus) {
+	if (!isAbsolute(path) || resolve(path) !== path || await realpath(path) !== path) throw new Error("skill 入口需要规范绝对路径。");
+	const entry = await readOwnedFile(path);
+	const item = entry && JSON.parse(entry.text);
+	const argv = (value) => Array.isArray(value) && value.length >= 2 && value.length <= 64 && value.every((part) => typeof part === "string" && part.length > 0 && part.length <= 4096 && !part.includes("\0"));
+	if (!object(item) || item.version !== 2 || !id(item.installationId) || !id(item.profileId) || !id(item.runtimeId) || !validProcessId(item.appPid) || typeof item.contextPath !== "string" || item.contextPath !== join(dirname(path), "application.json") || !argv(item.clientArgv) || !argv(item.launcherArgv) || !isAbsolute(item.clientArgv[0]) || item.clientArgv.at(-1) !== "--application" || Object.keys(item).some((key) => ![
+		"version",
+		"installationId",
+		"profileId",
+		"runtimeId",
+		"appPid",
+		"contextPath",
+		"clientArgv",
+		"launcherArgv"
+	].includes(key))) throw new Error("skill 安装元数据损坏；只支持应用上下文和 argv，不接受终端或项目身份缓存。");
+	const ownerFile = await readOwnedFile(join(dirname(path), ownerFilename));
+	const owner = ownerFile && parseOwner(ownerFile.text);
+	const contextFile = await readOwnedFile(item.contextPath);
+	const context = contextFile && JSON.parse(contextFile.text);
+	if (!owner || owner.installationId !== item.installationId || owner.profileId !== item.profileId || owner.runtimeId !== item.runtimeId || owner.appPid !== item.appPid || owner.files["entry.json"] !== entry?.sha || owner.files["application.json"] !== contextFile?.sha || !object(context) || context.version !== 1 || context.installationRoot !== dirname(path) || context.installationId !== item.installationId || context.profileId !== item.profileId || Object.keys(context).some((key) => ![
+		"version",
+		"installationRoot",
+		"installationId",
+		"profileId"
+	].includes(key))) throw new Error("应用上下文/owned 入口未完整发布或已被修改；不会回退项目协议。");
+	const current = await readLocalInstance(queryStatus);
+	if (current.runtimeId !== item.runtimeId || current.appPid !== item.appPid) throw new Error("当前公开 status 与已安装实例冲突；不选最新或其他 profile。");
+	return {
+		runtimeId: current.runtimeId,
+		contextPath: item.contextPath,
+		clientArgv: item.clientArgv
+	};
+}
+export { parseOwner as a, resolveSkillEntry as c, ownerFilename as i, validProcessId as l, integrationFileByteLimit as n, readLocalInstance as o, integrationOwner as r, readOwnedFile as s, contentHash as t };

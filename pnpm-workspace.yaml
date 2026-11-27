@@ -1,2 +1,0 @@
-# Project policy only. With no packages list, pnpm installs only the root package.
-ignoreScripts: true
