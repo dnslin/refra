@@ -550,7 +550,7 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
     await slowLocate;
 
     assert.equal(readCall, 2);
-    assert.equal(controller.getState().locatedStatement?.statementId, 'stmt-page0-origin');
+    assert.equal(controller.getState().locatedStatement, 'stmt-page0-origin');
     const locatedHtml = renderPluginPanelView(controller.getState()).bodyHtml;
     assert.equal(locatedHtml.includes('已定位到分页外原文'), true);
     assert.equal(locatedHtml.includes('这是位于早期分页之外的完整原文内容 🚀'), true);
@@ -709,4 +709,67 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
     assert.equal(histView.bodyHtml.includes('data-action="ask-followup"'), false);
     assert.equal(histView.composerHtml, '');
   });
+
+  it('keeps pagination available when the first followup page contains only completed requests', async () => {
+    const completed: FollowupItem[] = Array.from({ length: 10 }, (_, index) => ({
+      meetingId: 'mtg-fu-001', inputVersion: 2, referenceStatementId: 'stmt-reference',
+      targetSeatId: 'seat-codex-1', requestId: `completed-${index}`,
+      phase: 'cancelled', createdAt: 1700000000000 + index, reminder: 'sent'
+    }));
+    const queued: FollowupDetail = { ...completed[0]!, requestId: 'queued-next-page', phase: 'queued', question: '下一页待答追问正文' };
+    const env = createFollowupBridge({
+      panel: makeActiveMeetingSnapshot(),
+      listFollowups: query => ({ contractVersion, ok: true, value: query.after === undefined
+        ? { items: completed, nextCursor: 10 }
+        : { items: [queued], nextCursor: null } }),
+      readFollowup: () => ({ contractVersion, ok: true, value: queued })
+    });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes('data-action="load-more-followups"'), true);
+    await controller.loadMoreFollowups();
+    const html = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(html.includes(queued.question), true);
+    assert.equal(html.includes('data-action="load-more-followups"'), false);
+  });
+
+  for (const history of [false, true]) {
+    it(`reads a located long statement through the shared ${history ? 'history' : 'current'} text cache`, async () => {
+      const meeting = makeActiveMeetingSnapshot();
+      assert.ok(meeting.state === 'meeting');
+      const statementId = 'located-long-body';
+      const text = '甲'.repeat(1000) + '乙'.repeat(1000) + '完整尾段';
+      const label = { statementId, seatId: 'seat-claude-1', inputVersion: 2, kind: 'proposal' as const };
+      const detail: MeetingHistory = { ...meeting, phase: 'stopped', closedAt: 1700000000000 };
+      const env = createFollowupBridge({
+        panel: history ? { project: TEST_PROJECT, revision: 1, state: 'empty', binding: 'bound' } : meeting,
+        historyItems: history ? [{ meetingId: meeting.meetingId, closedAt: detail.closedAt!, topic: detail.topic, seatCount: 3, outcome: null }] : [],
+        readMeeting: () => ({ contractVersion, ok: true, value: detail }),
+        statements: query => ({ contractVersion, ok: true, value: query.after === undefined
+          ? { items: [], nextCursor: 1 }
+          : { items: [{ ...label, preview: '预览' }], nextCursor: null } }),
+        readStatement: query => {
+          const offset = query.offset ?? 0;
+          const end = Math.min(offset + 1000, text.length);
+          return { contractVersion, ok: true, value: { ...label, text: text.slice(offset, end), nextOffset: end < text.length ? end : null } };
+        }
+      });
+      const controller = createPluginPanelController(env.bridge);
+      await controller.load();
+      if (history) await controller.selectHistoryMeeting(meeting.meetingId);
+      await controller.locateStatement(statementId);
+      assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes('加载后续正文'), true);
+      await controller.loadStatementMoreText(statementId);
+      await controller.loadStatementMoreText(statementId);
+      let html = renderPluginPanelView(controller.getState()).bodyHtml;
+      assert.equal(html.includes(text), true);
+      assert.equal(html.includes('加载后续正文'), false);
+      await controller.locateStatement(statementId);
+      await controller.loadMoreStatements();
+      html = renderPluginPanelView(controller.getState()).bodyHtml;
+      assert.equal(html.includes(text), true);
+      assert.equal(html.match(/id="stmt-located-long-body"/g)?.length, 1);
+      assert.equal(html.includes('已定位到分页外原文'), false);
+    });
+  }
 });

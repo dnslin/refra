@@ -375,6 +375,10 @@ describe('formal Orca plugin closed-meeting history entry & read-only replay', (
     // Panel MUST surface the recently closed meeting's conclusion automatically (no blank setup trap!)
     assert.equal(controller.getState().viewMode, 'history');
     assert.equal(controller.getState().selectedHistoryMeetingId, DISAGREEMENT_HISTORY_DETAIL.meetingId);
+    const initialConclusion = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(initialConclusion.includes('表态尚未加载'), true);
+    assert.equal(initialConclusion.includes('尚未形成有效表态记录'), false);
+    assert.equal(initialConclusion.includes('data-action="load-more-statements"'), true);
 
     // Load remaining paginated statement (total 6 statements) & expand objection statement
     await controller.loadMoreStatements();
@@ -700,5 +704,65 @@ describe('formal Orca plugin closed-meeting history entry & read-only replay', (
 
     assert.equal(controller.getState().selectedHistoryMeetingId, itemB.meetingId);
     assert.equal(controller.getState().selectedHistoryDetail?.meetingId, itemB.meetingId);
+  });
+
+  it('settles concurrent historical full-text reads independently', async () => {
+    let resolveFirst!: (value: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    const first = new Promise<unknown>((resolve) => { resolveFirst = resolve; });
+    const second = new Promise<unknown>((resolve) => { resolveSecond = resolve; });
+    const pages: StatementPage[] = SIX_STATEMENTS_PAGE_1.slice(0, 2).map((item, index) => ({ ...item, text: index === 0 ? '历史第一条完整正文' : '历史第二条完整正文', nextOffset: null }));
+    const env = createHistoryBridge({
+      panel: { project: TEST_PROJECT, revision: 2, state: 'empty', binding: 'bound' },
+      readMeeting: meetingId => ({ contractVersion, ok: true, value: { ...DISAGREEMENT_HISTORY_DETAIL, meetingId } }),
+      listStatements: () => ({ contractVersion, ok: true, value: { items: SIX_STATEMENTS_PAGE_1.slice(0, 2), nextCursor: null } }),
+      readStatement: query => query.statementId === pages[0]!.statementId ? first : second
+    });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    await controller.selectHistoryMeeting('history-a');
+    controller.setMeetingTab('discussion');
+    const readA = controller.toggleStatementExpanded(pages[0]!.statementId);
+    const readB = controller.toggleStatementExpanded(pages[1]!.statementId);
+    resolveSecond({ contractVersion, ok: true, value: pages[1] });
+    await readB;
+    resolveFirst({ contractVersion, ok: true, value: pages[0] });
+    await readA;
+    const html = renderPluginPanelView(controller.getState()).bodyHtml;
+    for (const page of pages) {
+      assert.equal(controller.getState().historyStatementTexts[page.statementId]?.loading, false);
+      assert.equal(html.includes(page.text), true);
+    }
+  });
+
+  it('does not overwrite a fresh historical full-text cache after meeting A to B to A', async () => {
+    let resolveOld!: (value: unknown) => void;
+    let resolveFresh!: (value: unknown) => void;
+    const old = new Promise<unknown>((resolve) => { resolveOld = resolve; });
+    const fresh = new Promise<unknown>((resolve) => { resolveFresh = resolve; });
+    let reads = 0;
+    const page: StatementPage = { ...SIX_STATEMENTS_PAGE_1[0]!, text: '重新进入后的历史正文', nextOffset: null };
+    const env = createHistoryBridge({
+      panel: { project: TEST_PROJECT, revision: 2, state: 'empty', binding: 'bound' },
+      readMeeting: meetingId => ({ contractVersion, ok: true, value: { ...DISAGREEMENT_HISTORY_DETAIL, meetingId } }),
+      listStatements: () => ({ contractVersion, ok: true, value: { items: SIX_STATEMENTS_PAGE_1, nextCursor: null } }),
+      readStatement: () => ++reads === 1 ? old : fresh
+    });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    await controller.selectHistoryMeeting('history-a');
+    const oldRead = controller.toggleStatementExpanded(page.statementId);
+    await controller.selectHistoryMeeting('history-b');
+    await controller.selectHistoryMeeting('history-a');
+    const freshRead = controller.toggleStatementExpanded(page.statementId);
+    resolveFresh({ contractVersion, ok: true, value: page });
+    await freshRead;
+    resolveOld({ contractVersion, ok: true, value: { ...page, text: '过期历史会话正文' } });
+    await oldRead;
+    controller.setMeetingTab('discussion');
+    const html = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(html.includes(page.text), true);
+    assert.equal(html.includes('过期历史会话正文'), false);
+    assert.equal(controller.getState().historyStatementTexts[page.statementId]?.loading, false);
   });
 });

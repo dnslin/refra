@@ -15,7 +15,8 @@ import {
 } from './plugin-panel.ts';
 import {
   createStatementLocator,
-  syncPanelInlineControls
+  syncPanelInlineControls,
+  updatePanelEditingRegion
 } from './plugin-inline-controls.ts';
 import type { RolePresetSelection } from './plugin-roles.ts';
 
@@ -116,6 +117,9 @@ function mountPluginPanel(): void {
   const footerHost = requireElement('#footer-host-text', HTMLElement);
   const footerMeta = requireElement('#footer-meta-text', HTMLElement);
 
+  let bodyEditorScope: string | undefined;
+  let composerEditorScope: string | undefined;
+
   function renderFull(state: Readonly<PluginPanelState>): void {
     const prevScroll = panelBody.scrollTop;
     const preservedOpenFolds = new Set<string>();
@@ -134,8 +138,12 @@ function mountPluginPanel(): void {
     refreshBtn.disabled = view.refreshDisabled;
     diagBtn.setAttribute('aria-expanded', String(view.diagnosticsOpen));
     diagBtn.classList.toggle('is-active', view.diagnosticsOpen);
-    panelBody.innerHTML = view.bodyHtml;
-    composerSlot.innerHTML = view.composerHtml;
+    const nextBody = document.createElement('div');
+    nextBody.innerHTML = view.bodyHtml;
+    const nextComposer = document.createElement('div');
+    nextComposer.innerHTML = view.composerHtml;
+    bodyEditorScope = updatePanelEditingRegion(panelBody, nextBody, state, bodyEditorScope);
+    composerEditorScope = updatePanelEditingRegion(composerSlot, nextComposer, state, composerEditorScope);
     for (const foldId of preservedOpenFolds) {
       const fold = panelBody.querySelector(`details[data-fold-id="${CSS.escape(foldId)}"]`);
       if (fold instanceof HTMLDetailsElement && !fold.open) {

@@ -49,6 +49,94 @@ function hasSeatFieldErrors(fields: readonly FieldError[] | undefined, idx: numb
   return false;
 }
 
+/** Refresh display branches without detaching the two forms or their surviving controls. */
+export function updatePanelEditingRegion(
+  current: Element,
+  next: Element,
+  state: Readonly<PluginPanelState>,
+  previousScope?: string
+): string {
+  const scope = JSON.stringify([
+    state.configProject?.hostId,
+    state.configProject?.projectId,
+    state.configProject?.workspaceId,
+    state.viewMode,
+    state.panel?.state === 'meeting' ? state.panel.meetingId : null,
+    ...(current.id === 'composer-slot' ? [state.followupDraft?.scope, state.followupDraft?.requestId] : [])
+  ]);
+  const retained = new Map<Node, Element>([[next, current]]);
+  if (previousScope === scope) {
+    for (const nextForm of next.querySelectorAll('#config-form, #followup-form')) {
+      const currentForm = current.querySelector(`#${nextForm.id}`);
+      if (!currentForm) continue;
+
+      const controlKey = (control: Element): string => JSON.stringify([
+        control.tagName,
+        control.closest('[data-seat-id]')?.getAttribute('data-seat-id'),
+        control.getAttribute('data-seat-field') ?? (control.id || control.getAttribute('name'))
+      ]);
+      const controls = new Map(
+        Array.from(currentForm.querySelectorAll('input, textarea, select'), (control) => [controlKey(control), control])
+      );
+      const keepPath = (oldElement: Element, newElement: Element): void => {
+        let oldPart: Element | null = oldElement;
+        let newPart: Element | null = newElement;
+        while (oldPart && newPart && oldPart !== current && newPart !== next) {
+          if (oldPart.tagName !== newPart.tagName) break;
+          retained.set(newPart, oldPart);
+          oldPart = oldPart.parentElement;
+          newPart = newPart.parentElement;
+        }
+      };
+      keepPath(currentForm, nextForm);
+      for (const nextControl of nextForm.querySelectorAll('input, textarea, select')) {
+        const oldControl = controls.get(controlKey(nextControl));
+        if (oldControl) keepPath(oldControl, nextControl);
+      }
+    }
+  }
+
+  const update = (oldElement: Element, newElement: Element): void => {
+    if (oldElement !== current) {
+      for (const attr of Array.from(oldElement.attributes)) {
+        // Never briefly hide a live editor inside an already-open disclosure.
+        if (attr.name === 'open' && oldElement.tagName === 'DETAILS') continue;
+        if (!newElement.hasAttribute(attr.name)) oldElement.removeAttribute(attr.name);
+      }
+      for (const attr of newElement.attributes) {
+        if (oldElement.getAttribute(attr.name) !== attr.value) oldElement.setAttribute(attr.name, attr.value);
+      }
+    }
+    const isControl = oldElement.matches('input, textarea, select');
+    const value = isControl ? (newElement as HTMLInputElement).value : undefined;
+    if (!oldElement.matches('input, textarea')) {
+      const children = Array.from(newElement.childNodes);
+      const keptChildren = new Set(children.map((child) => retained.get(child)));
+      for (const child of Array.from(oldElement.childNodes)) {
+        if (!keptChildren.has(child as Element)) oldElement.removeChild(child);
+      }
+      let cursor = oldElement.firstChild;
+      for (const child of children) {
+        const kept = retained.get(child);
+        if (kept) {
+          if (kept !== cursor) oldElement.insertBefore(kept, cursor);
+          update(kept, child as Element);
+          cursor = kept.nextSibling;
+        } else {
+          oldElement.insertBefore(child, cursor);
+        }
+      }
+    }
+    // Equal values are deliberately not assigned: selection and active IME composition stay untouched.
+    if (isControl) {
+      const oldControl = oldElement as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+      if (oldControl.value !== value) oldControl.value = value!;
+    }
+  };
+  update(current, next);
+  return scope;
+}
+
 export function syncPanelInlineControls(
   doc: InlinePatchDocument,
   state: Readonly<PluginPanelState>,
@@ -80,6 +168,18 @@ export function syncPanelInlineControls(
     discardBtn.disabled = !state.dirty || state.saveStatus === 'saving';
   }
 
+  const followupDraft = state.followupDraft;
+  if (followupDraft) {
+    const payloadLocked = followupDraft.submitting || !!followupDraft.submitError?.retrySameRequest;
+    const question = doc.getElementById('followup-question-input');
+    if (question) {
+      question.disabled = payloadLocked || !!(state.followupTargetCapability && !state.followupTargetCapability.enabled);
+    }
+    for (const target of doc.querySelectorAll('[data-action="select-followup-target"]')) {
+      target.disabled = payloadLocked;
+    }
+  }
+
   if (editedFieldKey) {
     const escapedKey = escapeCssSelectorValue(editedFieldKey);
     const slot = doc.querySelector(`[data-error-for="${escapedKey}"]`);
@@ -96,7 +196,7 @@ export function syncPanelInlineControls(
       const submitBtn = doc.getElementById('followup-submit-btn');
       if (submitBtn && 'disabled' in submitBtn) {
         const draft = state.followupDraft;
-        const capDisabled =
+        const capDisabled = !draft?.submitError?.retrySameRequest &&
           state.followupTargetCapability && !state.followupTargetCapability.enabled;
         submitBtn.disabled =
           !draft ||

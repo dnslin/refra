@@ -49,7 +49,6 @@ import {
   renderMeetingMainSection,
   type LoadedFollowupDetail,
   type LoadedStatementText,
-  type LocatedExternalStatement,
   type StatementSummaryItem
 } from './plugin-meeting-section.ts';
 import {
@@ -146,7 +145,7 @@ export interface PluginPanelState {
   meetingFollowupCapability: FollowupCapability | null;
   followupTargetCapability: FollowupCapability | null;
   followupDraft: FollowupDraftState | null;
-  locatedStatement: LocatedExternalStatement | null;
+  locatedStatement: string | null;
   // 已结束历史会议的有界列表与只读详情（与当前活动会议及准备配置草稿完全隔离）
   viewMode: PanelViewMode;
   userPinnedSetup: boolean;
@@ -174,7 +173,7 @@ export interface PluginPanelState {
   historyFollowupsLoadingMore: boolean;
   historyFollowupsError: ClientError | null;
   historyFollowupDetails: Record<string, LoadedFollowupDetail>;
-  historyLocatedStatement: LocatedExternalStatement | null;
+  historyLocatedStatement: string | null;
   historyMeetingTab: MeetingViewTab;
   historyHighlightedStatementId: string | null;
   // 纯 UI 交互态（不影响权威数据）
@@ -607,18 +606,15 @@ export function createPluginPanelController(
   let saveSeq = 0;
   let catalogSeq = 0;
   let statementsSeq = 0;
-  let statementReadSeq = 0;
   let meetingHistorySeq = 0;
   let historyListSeq = 0;
   let historyDetailSeq = 0;
   let historyStatementsSeq = 0;
-  let historyStatementReadSeq = 0;
   let followupsSeq = 0;
   let historyFollowupsSeq = 0;
   let meetingCapSeq = 0;
   let targetCapSeq = 0;
-  let locateSeq = 0;
-  let historyLocateSeq = 0;
+  const statementReads = new WeakMap<LoadedStatementText, Promise<void>>();
 
   function notify(structural: boolean): void {
     onChange?.(state, structural);
@@ -637,18 +633,14 @@ export function createPluginPanelController(
       ++saveSeq;
       state.saveStatus = 'idle';
       ++statementsSeq;
-      ++statementReadSeq;
       ++meetingHistorySeq;
       ++historyListSeq;
       ++historyDetailSeq;
       ++historyStatementsSeq;
-      ++historyStatementReadSeq;
       ++followupsSeq;
       ++historyFollowupsSeq;
       ++meetingCapSeq;
       ++targetCapSeq;
-      ++locateSeq;
-      ++historyLocateSeq;
       clearStatementsState(state);
       clearAllHistoryState(state);
       state.panel = null;
@@ -782,54 +774,45 @@ export function createPluginPanelController(
     notify(true);
   }
 
-  async function fetchStatementPage(statementId: string, offset?: number): Promise<void> {
-    if (!client || state.panel?.state !== 'meeting') return;
+  function fetchStatementPage(statementId: string, offset?: number): Promise<void> {
+    if (!client || state.panel?.state !== 'meeting') return Promise.resolve();
     const meetingId = state.panel.meetingId;
     const isNextPage = offset !== undefined && offset > 0;
-
     const existing = state.statementTexts[statementId];
-    if (existing?.loading) return;
+    const pending = existing && statementReads.get(existing);
+    if (pending) return pending;
 
-    state.statementTexts[statementId] = {
+    const current: LoadedStatementText = {
       text: isNextPage && existing ? existing.text : '',
       suggestion: isNextPage && existing ? existing.suggestion : undefined,
       nextOffset: isNextPage && existing ? existing.nextOffset : null,
       loading: true,
+      statement: existing?.statement,
       error: null
     };
-    notify(true);
-
-    const seq = ++statementReadSeq;
-    const query =
-      offset !== undefined ? { meetingId, statementId, offset } : { meetingId, statementId };
-    const res = await client.readStatement(query);
-
-    if (
-      seq !== statementReadSeq ||
-      state.panel?.state !== 'meeting' ||
-      state.panel.meetingId !== meetingId
-    ) {
-      return;
-    }
-
-    const current = state.statementTexts[statementId];
-    if (!current) return;
-
-    if (!res.ok) {
+    state.statementTexts[statementId] = current;
+    const query = offset !== undefined ? { meetingId, statementId, offset } : { meetingId, statementId };
+    const request = client.readStatement(query).then((res) => {
+      statementReads.delete(current);
+      if (state.statementTexts[statementId] !== current || state.panel?.state !== 'meeting' || state.panel.meetingId !== meetingId) return;
+      if (!res.ok) {
+        current.loading = false;
+        current.error = res.error;
+        notify(true);
+        return;
+      }
+      const { text, nextOffset, suggestion, ...statement } = res.value;
+      current.text = isNextPage ? current.text + text : text;
+      current.statement = statement;
+      if (suggestion !== undefined) current.suggestion = suggestion;
+      current.nextOffset = nextOffset;
       current.loading = false;
-      current.error = res.error;
+      current.error = null;
       notify(true);
-      return;
-    }
-
-    current.text = isNextPage ? current.text + res.value.text : res.value.text;
-    if (res.value.suggestion !== undefined) {
-      current.suggestion = res.value.suggestion;
-    }
-    current.nextOffset = res.value.nextOffset;
-    current.loading = false;
-    current.error = null;
+    });
+    statementReads.set(current, request);
     notify(true);
+    return request;
   }
 
   async function fetchHistoryList(before?: MeetingHistoryCursor): Promise<boolean> {
@@ -971,52 +954,45 @@ export function createPluginPanelController(
     notify(true);
   }
 
-  async function fetchHistoryStatementPage(statementId: string, offset?: number): Promise<void> {
-    if (!client || !state.selectedHistoryMeetingId) return;
+  function fetchHistoryStatementPage(statementId: string, offset?: number): Promise<void> {
+    if (!client || !state.selectedHistoryMeetingId) return Promise.resolve();
     const meetingId = state.selectedHistoryMeetingId;
     const isNextPage = offset !== undefined && offset > 0;
     const existing = state.historyStatementTexts[statementId];
-    if (existing?.loading) return;
+    const pending = existing && statementReads.get(existing);
+    if (pending) return pending;
 
-    state.historyStatementTexts[statementId] = {
+    const current: LoadedStatementText = {
       text: isNextPage && existing ? existing.text : '',
       suggestion: isNextPage && existing ? existing.suggestion : undefined,
       nextOffset: isNextPage && existing ? existing.nextOffset : null,
       loading: true,
+      statement: existing?.statement,
       error: null
     };
-    notify(true);
-
-    const seq = ++historyStatementReadSeq;
-    const query =
-      offset !== undefined ? { meetingId, statementId, offset } : { meetingId, statementId };
-    const res = await client.readStatement(query);
-
-    if (
-      seq !== historyStatementReadSeq ||
-      state.selectedHistoryMeetingId !== meetingId
-    ) {
-      return;
-    }
-
-    const current = state.historyStatementTexts[statementId];
-    if (!current) return;
-
-    if (!res.ok) {
+    state.historyStatementTexts[statementId] = current;
+    const query = offset !== undefined ? { meetingId, statementId, offset } : { meetingId, statementId };
+    const request = client.readStatement(query).then((res) => {
+      statementReads.delete(current);
+      if (state.historyStatementTexts[statementId] !== current || state.selectedHistoryMeetingId !== meetingId) return;
+      if (!res.ok) {
+        current.loading = false;
+        current.error = res.error;
+        notify(true);
+        return;
+      }
+      const { text, nextOffset, suggestion, ...statement } = res.value;
+      current.text = isNextPage ? current.text + text : text;
+      current.statement = statement;
+      if (suggestion !== undefined) current.suggestion = suggestion;
+      current.nextOffset = nextOffset;
       current.loading = false;
-      current.error = res.error;
+      current.error = null;
       notify(true);
-      return;
-    }
-
-    current.text = isNextPage ? current.text + res.value.text : res.value.text;
-    if (res.value.suggestion !== undefined) {
-      current.suggestion = res.value.suggestion;
-    }
-    current.nextOffset = res.value.nextOffset;
-    current.loading = false;
-    current.error = null;
+    });
+    statementReads.set(current, request);
     notify(true);
+    return request;
   }
 
   async function openHistoryMeetingById(
@@ -1029,9 +1005,7 @@ export function createPluginPanelController(
     if (!isSame) {
       ++historyDetailSeq;
       ++historyStatementsSeq;
-      ++historyStatementReadSeq;
       ++historyFollowupsSeq;
-      ++historyLocateSeq;
       clearSelectedHistoryDetailState(state);
       state.selectedHistoryMeetingId = meetingId;
       state.historyMeetingTab = 'conclusion';
@@ -1331,12 +1305,10 @@ export function createPluginPanelController(
   async function syncMeetingDetailsForCurrentPanel(): Promise<void> {
     if (state.panel?.state !== 'meeting') {
       ++statementsSeq;
-      ++statementReadSeq;
       ++meetingHistorySeq;
       ++followupsSeq;
       ++meetingCapSeq;
       ++targetCapSeq;
-      ++locateSeq;
       if (
         state.statementsMeetingId !== null ||
         state.statements.length > 0 ||
@@ -1541,9 +1513,7 @@ export function createPluginPanelController(
       ++historyListSeq;
       ++historyDetailSeq;
       ++historyStatementsSeq;
-      ++historyStatementReadSeq;
       ++historyFollowupsSeq;
-      ++historyLocateSeq;
       clearAllHistoryState(state);
     }
 
@@ -1826,71 +1796,44 @@ export function createPluginPanelController(
 
     async locateStatement(statementId: string): Promise<void> {
       if (state.viewMode === 'history') {
-        const seq = ++historyLocateSeq;
+        if (!state.selectedHistoryMeetingId) return;
         state.historyMeetingTab = 'discussion';
         state.historyHighlightedStatementId = statementId;
-        const alreadyLoaded = state.historyStatements.some((s) => s.statementId === statementId);
-        if (alreadyLoaded) {
-          state.historyLocatedStatement = null;
+        state.historyLocatedStatement = state.historyStatements.some((s) => s.statementId === statementId)
+          ? null : statementId;
+        if (state.historyLocatedStatement === null) {
           notify(true);
           return;
         }
-        const meetingId = state.selectedHistoryMeetingId;
-        if (!client || !meetingId) {
-          notify(true);
-          return;
-        }
-        state.historyLocatedStatement = { statementId, status: 'loading', page: null, error: null };
+        state.historyExpandedStatements[statementId] = true;
         notify(true);
-        const res = await client.readStatement({ meetingId, statementId });
-        if (seq !== historyLocateSeq || state.selectedHistoryMeetingId !== meetingId) return;
-        state.historyLocatedStatement = res.ok
-          ? { statementId, status: 'ready', page: res.value, error: null }
-          : { statementId, status: 'error', page: null, error: res.error };
-        notify(true);
+        const cached = state.historyStatementTexts[statementId];
+        if (!cached || cached.loading || (cached.error && !cached.text)) await fetchHistoryStatementPage(statementId);
         return;
       }
-
-      const seq = ++locateSeq;
+      if (state.panel?.state !== 'meeting') return;
       state.meetingTab = 'discussion';
       state.highlightedStatementId = statementId;
-      const alreadyLoaded = state.statements.some((s) => s.statementId === statementId);
-      if (alreadyLoaded) {
-        state.locatedStatement = null;
+      state.locatedStatement = state.statements.some((s) => s.statementId === statementId)
+        ? null : statementId;
+      if (state.locatedStatement === null) {
         notify(true);
         return;
       }
-      if (!client || state.panel?.state !== 'meeting') {
-        notify(true);
-        return;
-      }
-      const meetingId = state.panel.meetingId;
-      state.locatedStatement = { statementId, status: 'loading', page: null, error: null };
+      state.expandedStatements[statementId] = true;
       notify(true);
-      const res = await client.readStatement({ meetingId, statementId });
-      if (
-        seq !== locateSeq ||
-        state.panel?.state !== 'meeting' ||
-        state.panel.meetingId !== meetingId
-      ) {
-        return;
-      }
-      state.locatedStatement = res.ok
-        ? { statementId, status: 'ready', page: res.value, error: null }
-        : { statementId, status: 'error', page: null, error: res.error };
-      notify(true);
+      const cached = state.statementTexts[statementId];
+      if (!cached || cached.loading || (cached.error && !cached.text)) await fetchStatementPage(statementId);
     },
 
     dismissLocatedStatement(): void {
       if (state.viewMode === 'history') {
         if (!state.historyLocatedStatement) return;
-        ++historyLocateSeq;
         state.historyLocatedStatement = null;
         notify(true);
         return;
       }
       if (!state.locatedStatement) return;
-      ++locateSeq;
       state.locatedStatement = null;
       notify(true);
     },
@@ -1916,11 +1859,8 @@ export function createPluginPanelController(
         return;
       }
       const panel = state.panel;
-      const stmt =
-        state.statements.find((s) => s.statementId === statementId) ??
-        (state.locatedStatement?.page?.statementId === statementId
-          ? state.locatedStatement.page
-          : undefined);
+      const stmt = state.statements.find((s) => s.statementId === statementId)
+        ?? state.statementTexts[statementId]?.statement;
       if (!stmt || stmt.inputVersion !== panel.inputVersion) {
         return;
       }
@@ -1983,11 +1923,8 @@ export function createPluginPanelController(
       const targetId = state.followupDraft?.pendingSwitchStatementId;
       if (!targetId || state.panel?.state !== 'meeting') return;
       const panel = state.panel;
-      const stmt =
-        state.statements.find((s) => s.statementId === targetId) ??
-        (state.locatedStatement?.page?.statementId === targetId
-          ? state.locatedStatement.page
-          : undefined);
+      const stmt = state.statements.find((s) => s.statementId === targetId)
+        ?? state.statementTexts[targetId]?.statement;
       if (!stmt) return;
       const defaultSeatId = selectDefaultFollowupTargetSeat(panel.configuration.seats, stmt.seatId);
       state.followupTargetCapability = null;
@@ -3425,29 +3362,19 @@ export function renderPluginPanelView(
     );
     const resolveQuote = (stmtId: string | null): FollowupQuoteRefView | null => {
       if (!stmtId) return null;
-      const found = state.statements.find((s) => s.statementId === stmtId);
-      const seat = found ? seatById.get(found.seatId) : undefined;
+      const loaded = state.statementTexts[stmtId];
+      const listed = state.statements.find((s) => s.statementId === stmtId);
+      const stmt = listed ?? loaded?.statement;
+      if (!stmt) return null;
+      const seat = seatById.get(stmt.seatId);
       const agentLabel = seat
         ? (resolveCatalogAgent(state.availableAgents, seat.agent)?.name ?? seat.agent)
         : '';
-      const authorName = seat?.displayName || agentLabel || '原发言';
-      const loaded = state.statementTexts[stmtId];
-      if (found) {
-        return { statementId: stmtId, authorName, preview: loaded?.text || found.preview };
-      }
-      if (state.locatedStatement?.page?.statementId === stmtId) {
-        const page = state.locatedStatement.page;
-        const pageSeat = seatById.get(page.seatId);
-        const pageAgent = pageSeat
-          ? (resolveCatalogAgent(state.availableAgents, pageSeat.agent)?.name ?? pageSeat.agent)
-          : '';
-        return {
-          statementId: stmtId,
-          authorName: pageSeat?.displayName || pageAgent || '原发言',
-          preview: page.text
-        };
-      }
-      return null;
+      return {
+        statementId: stmtId,
+        authorName: seat?.displayName || agentLabel || '原发言',
+        preview: loaded?.text || listed?.preview || ''
+      };
     };
 
     const seatOptions: FollowupSeatOptionView[] = meetingPanel.configuration.seats.map((seat) => {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import {
   contractVersion,
@@ -29,6 +30,7 @@ import {
 import {
   createStatementLocator,
   syncPanelInlineControls,
+  updatePanelEditingRegion,
   type InlinePatchDocument,
   type InlinePatchElement
 } from '../src/plugin-inline-controls.ts';
@@ -598,7 +600,7 @@ describe('QA-01 UI regression: citation locate, read-only history & seat editing
     assert.equal(highlightedCard.classList.contains('is-highlighted'), false);
   });
 
-  it('cancels stale in-flight history locateStatement when user clicks an in-page statement or switches history meeting, and clears located box highlight', async () => {
+  it('ignores stale history origins and keeps the loaded origin readable after clearing its highlight', async () => {
     let signalSlowStarted!: () => void;
     const slowStarted = new Promise<void>((resolve) => {
       signalSlowStarted = resolve;
@@ -679,16 +681,12 @@ describe('QA-01 UI regression: citation locate, read-only history & seat editing
     assert.equal(controller.getState().historyLocatedStatement, null);
     assert.equal(controller.getState().historyHighlightedStatementId, 'stmt-h-in');
 
-    // Out-of-page ready located box highlights initially, then loses is-highlighted after clearHighlight()
     await controller.locateStatement('stmt-h-fast-out');
-    assert.equal(
-      renderPluginPanelView(controller.getState()).bodyHtml.includes('located-statement-box is-highlighted'),
-      true
-    );
+    assert.equal(controller.getState().historyHighlightedStatementId, 'stmt-h-fast-out');
+    assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes('分页外历史原文'), true);
     controller.clearHighlight();
-    const afterClearHtml = renderPluginPanelView(controller.getState()).bodyHtml;
-    assert.equal(afterClearHtml.includes('located-statement-box is-highlighted'), false);
-    assert.equal(afterClearHtml.includes('located-statement-box" id="stmt-stmt-h-fast-out"'), true);
+    assert.equal(controller.getState().historyHighlightedStatementId, null);
+    assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes('分页外历史原文'), true);
   });
 
   it('guards repeated same-ID locate completions in both resolution orders, preserves full highlight duration, and prevents post-dispose side effects', async () => {
@@ -941,4 +939,317 @@ describe('QA-01 UI regression: citation locate, read-only history & seat editing
       assert.equal(cleared2, 0);
     }
   });
+});
+
+// This DOM fake treats every removal/reinsert as a real disconnect: focus and IME are lost.
+// It intentionally cannot make a detach-and-refocus implementation pass continuity assertions.
+class EditingElement {
+  readonly tagName: string;
+  readonly owner: { activeElement: EditingElement | null };
+  readonly attrs = new Map<string, string>();
+  readonly childNodes: EditingElement[] = [];
+  parentElement: EditingElement | null = null;
+  connectedRoot = false;
+  selectionStart = 2;
+  selectionEnd = 5;
+  composing = false;
+  valueAssignments = 0;
+  private rawValue: string;
+
+  constructor(
+    owner: { activeElement: EditingElement | null },
+    tag: string,
+    attrs: Record<string, string> = {},
+    children: EditingElement[] = [],
+    value = ''
+  ) {
+    this.owner = owner;
+    this.tagName = tag.toUpperCase();
+    for (const [name, content] of Object.entries(attrs)) this.attrs.set(name, content);
+    this.rawValue = value;
+    for (const child of children) this.insertBefore(child, null);
+  }
+
+  get id() { return this.attrs.get('id') ?? ''; }
+  get attributes() { return Array.from(this.attrs, ([name, value]) => ({ name, value })); }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get nextSibling(): EditingElement | null {
+    const siblings = this.parentElement?.childNodes;
+    return siblings?.[(siblings.indexOf(this)) + 1] ?? null;
+  }
+  get isConnected(): boolean { return this.parentElement?.isConnected ?? this.connectedRoot; }
+  get value() { return this.rawValue; }
+  set value(value: string) {
+    this.rawValue = value;
+    this.valueAssignments += 1;
+    this.selectionStart = this.selectionEnd = value.length;
+    this.composing = false;
+  }
+  getAttribute(name: string) { return this.attrs.get(name) ?? null; }
+  hasAttribute(name: string) { return this.attrs.has(name); }
+  setAttribute(name: string, value: string) { this.attrs.set(name, value); }
+  removeAttribute(name: string) { this.attrs.delete(name); }
+  matches(selector: string): boolean {
+    return selector.split(',').some((part) => {
+      const key = part.trim();
+      if (key.startsWith('#')) return this.id === key.slice(1);
+      if (key.startsWith('[')) return this.hasAttribute(key.slice(1, -1));
+      return this.tagName === key.toUpperCase();
+    });
+  }
+  closest(selector: string): EditingElement | null {
+    let node: EditingElement | null = this;
+    while (node && !node.matches(selector)) node = node.parentElement;
+    return node;
+  }
+  querySelectorAll(selector: string): EditingElement[] {
+    return this.childNodes.flatMap((child) => [
+      ...(child.matches(selector) ? [child] : []),
+      ...child.querySelectorAll(selector)
+    ]);
+  }
+  querySelector(selector: string): EditingElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  removeChild(child: EditingElement): EditingElement {
+    assert.equal(child.parentElement, this);
+    const active = this.owner.activeElement;
+    for (let node = active; node; node = node.parentElement) {
+      if (node !== child) continue;
+      active!.composing = false;
+      this.owner.activeElement = null;
+      break;
+    }
+    this.childNodes.splice(this.childNodes.indexOf(child), 1);
+    child.parentElement = null;
+    return child;
+  }
+  insertBefore(child: EditingElement, before: EditingElement | null): EditingElement {
+    child.parentElement?.removeChild(child);
+    const index = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
+    assert.notEqual(index, -1);
+    this.childNodes.splice(index, 0, child);
+    child.parentElement = this;
+    return child;
+  }
+}
+
+const EDITING_STATE: Readonly<PluginPanelState> = {
+  ...createPluginPanelController(null).getState(),
+  configProject: TEST_PROJECT,
+  panel: makeActiveMeeting(),
+  followupDraft: {
+    scope: { projectId: TEST_PROJECT.projectId, meetingId: 'mtg-qa-active', inputVersion: 1, referenceStatementId: 'stmt-p1' },
+    requestId: 'draft-original', targetSeatId: 'seat-1', question: '追问草稿正在输入', open: true,
+    pendingSwitchStatementId: null, submitting: false, submitError: null
+  }
+};
+
+function editingFixture(options: { composer?: boolean; seats?: string[]; disabled?: boolean; error?: boolean; status?: string } = {}) {
+  const owner: { activeElement: EditingElement | null } = { activeElement: null };
+  const controlAttrs: Record<string, string> = options.disabled ? { disabled: '' } : {};
+  const inputs = options.composer
+    ? [new EditingElement(owner, 'textarea', { id: 'followup-question-input', ...controlAttrs }, [], '追问草稿正在输入')]
+    : [
+        new EditingElement(owner, 'textarea', { id: 'config-topic', ...controlAttrs }, [], '议题草稿正在输入'),
+        new EditingElement(owner, 'textarea', { id: 'config-constraints', ...controlAttrs }, [], '约束草稿正在输入')
+      ];
+  const seatInputs = (options.seats ?? []).map((seatId, index) => new EditingElement(owner, 'input', {
+    name: `seats[${index}].displayName`, 'data-seat-field': 'displayName', ...controlAttrs
+  }, [], seatId));
+  const form = new EditingElement(owner, 'form', { id: options.composer ? 'followup-form' : 'config-form' }, [
+    ...(options.error ? [new EditingElement(owner, 'aside', { id: 'save-error-banner' })] : []),
+    ...inputs.map((input) => new EditingElement(owner, 'label', {}, [input])),
+    new EditingElement(owner, 'div', { class: 'seat-list' }, seatInputs.map((input, index) =>
+      new EditingElement(owner, 'div', { 'data-seat-id': options.seats![index]! }, [input])
+    )),
+    new EditingElement(owner, 'button', { id: 'submit', ...controlAttrs })
+  ]);
+  const root = new EditingElement(owner, 'div', { id: options.composer ? 'composer-slot' : 'panel-body' }, [
+    new EditingElement(owner, 'section', { id: 'meeting-display', 'data-status': options.status ?? 'old' }),
+    new EditingElement(owner, 'details', { id: 'editing-fold' }, [form])
+  ]);
+  const container = new EditingElement(owner, 'div', { id: root.id });
+  const scope = updatePanelEditingRegion(container as unknown as Element, root as unknown as Element, EDITING_STATE);
+  return { root: container, form, inputs, seatInputs, owner, scope };
+}
+
+describe('stable panel editing regions', () => {
+  it('keeps config/topic/constraint/seat nodes connected with focus, selection and composition while meeting display refreshes', () => {
+    for (const field of ['topic', 'constraints', 'seat'] as const) {
+      const current = editingFixture({ seats: ['seat-a', 'seat-b'] });
+      current.root.connectedRoot = true;
+      const editing = field === 'seat' ? current.seatInputs[1]! : current.inputs[field === 'topic' ? 0 : 1]!;
+      current.owner.activeElement = editing;
+      editing.composing = true;
+      const next = editingFixture({ seats: ['seat-a', 'seat-b'], status: 'new answer' });
+      updatePanelEditingRegion(current.root as unknown as Element, next.root as unknown as Element, EDITING_STATE, current.scope);
+      assert.equal(current.root.querySelector('#config-form'), current.form);
+      assert.equal(editing.isConnected, true);
+      assert.equal(current.owner.activeElement, editing);
+      assert.deepEqual([editing.selectionStart, editing.selectionEnd], [2, 5]);
+      assert.equal(editing.composing, true);
+      assert.equal(editing.valueAssignments, 0);
+      assert.equal(current.root.querySelector('#meeting-display')?.getAttribute('data-status'), 'new answer');
+      assert.equal(current.root.id, 'panel-body');
+    }
+  });
+
+  it('keeps the followup question during asynchronous display updates and reflects disable/error/restore states in place', () => {
+    const current = editingFixture({ composer: true });
+    current.root.connectedRoot = true;
+    const question = current.inputs[0]!;
+    current.owner.activeElement = question;
+    question.composing = true;
+    updatePanelEditingRegion(current.root as unknown as Element, editingFixture({ composer: true }).root as unknown as Element, EDITING_STATE, current.scope);
+    assert.equal(current.owner.activeElement, question);
+    assert.equal(question.isConnected, true);
+    assert.equal(question.composing, true);
+    assert.equal(question.valueAssignments, 0);
+
+    const submitting = editingFixture({ composer: true, disabled: true, error: true });
+    updatePanelEditingRegion(current.root as unknown as Element, submitting.root as unknown as Element, EDITING_STATE, current.scope);
+    assert.equal(question.hasAttribute('disabled'), true);
+    assert.ok(current.root.querySelector('#save-error-banner'));
+    assert.equal(current.root.querySelector('#submit')?.hasAttribute('disabled'), true);
+    const restored = editingFixture({ composer: true });
+    restored.inputs[0]!.value = '明确还原的新内容';
+    updatePanelEditingRegion(current.root as unknown as Element, restored.root as unknown as Element, EDITING_STATE, current.scope);
+    assert.equal(question.hasAttribute('disabled'), false);
+    assert.equal(current.root.querySelector('#save-error-banner'), null);
+    assert.equal(question.value, '明确还原的新内容');
+  });
+
+  it('removes the deleted seat but retains the surviving seat identity when its field index changes', () => {
+    const current = editingFixture({ seats: ['seat-a', 'seat-b'] });
+    current.root.connectedRoot = true;
+    const survivor = current.seatInputs[1]!;
+    current.owner.activeElement = survivor;
+    updatePanelEditingRegion(current.root as unknown as Element, editingFixture({ seats: ['seat-b'] }).root as unknown as Element, EDITING_STATE, current.scope);
+    assert.equal(current.seatInputs[0]!.isConnected, false);
+    assert.equal(survivor.isConnected, true);
+    assert.equal(current.owner.activeElement, survivor);
+    assert.equal(survivor.getAttribute('name'), 'seats[0].displayName');
+    assert.equal(survivor.value, 'seat-b');
+  });
+
+  it('replaces forms at project/meeting/draft boundaries instead of reusing previous-scope controls', () => {
+    const switches: Readonly<PluginPanelState>[] = [
+      { ...EDITING_STATE, configProject: { ...TEST_PROJECT, projectId: 'other-project' } },
+      { ...EDITING_STATE, panel: makeActiveMeeting({ meetingId: 'other-meeting' }) },
+      { ...EDITING_STATE, followupDraft: { ...EDITING_STATE.followupDraft!, requestId: 'other-draft' } }
+    ];
+    for (const [index, state] of switches.entries()) {
+      const composer = index === 2;
+      const current = editingFixture({ composer });
+      current.root.connectedRoot = true;
+      current.owner.activeElement = current.inputs[0]!;
+      const next = editingFixture({ composer });
+      updatePanelEditingRegion(current.root as unknown as Element, next.root as unknown as Element, state, current.scope);
+      assert.equal(current.inputs[0]!.isConnected, false);
+      assert.equal(current.owner.activeElement, null);
+      assert.notEqual(current.root.querySelector(composer ? '#followup-form' : '#config-form'), current.form);
+    }
+  });
+
+  it('does not unlock an unknown-result followup payload during an inline patch', async () => {
+    const env = createQaBridge({ panel: makeActiveMeeting() });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    const draft = {
+      scope: { projectId: TEST_PROJECT.projectId, meetingId: 'mtg-qa-active', inputVersion: 1, referenceStatementId: 'stmt-p1' },
+      requestId: 'retry-original', targetSeatId: 'seat-1', question: '保留原问题', open: true,
+      pendingSwitchStatementId: null, submitting: false,
+      submitError: { code: 'transport_error', message: '结果未知', retrySameRequest: true }
+    };
+    const state = { ...controller.getState(), followupDraft: draft };
+    const question = { disabled: false } as InlinePatchElement;
+    const target = { disabled: false } as InlinePatchElement;
+    const doc: InlinePatchDocument = {
+      getElementById: (id) => id === 'followup-question-input' ? question : null,
+      querySelector: () => null,
+      querySelectorAll: (selector) => selector === '[data-action="select-followup-target"]' ? [target] : []
+    };
+    syncPanelInlineControls(doc, state);
+    assert.equal(question.disabled, true);
+    assert.equal(target.disabled, true);
+    draft.submitError.retrySameRequest = false;
+    syncPanelInlineControls(doc, state);
+    assert.equal(question.disabled, false);
+    assert.equal(target.disabled, false);
+    draft.submitting = true;
+    syncPanelInlineControls(doc, state);
+    assert.equal(question.disabled, true);
+    assert.equal(target.disabled, true);
+  });
+});
+
+describe('shared in-flight origin reads', () => {
+  for (const history of [false, true]) {
+    it(`waits for the shared ${history ? 'history' : 'current'} origin before focusing and timing its highlight`, async t => {
+      const statementId = 'pending-shared-origin';
+      const text = '真实首段返回后才完成定位';
+      let resolveRead!: (value: unknown) => void;
+      const read = new Promise<unknown>((resolve) => { resolveRead = resolve; });
+      const response = { contractVersion, ok: true, value: {
+        statementId, seatId: 'seat-1', inputVersion: 1, kind: 'proposal', text, nextOffset: null
+      } satisfies StatementPage };
+      const env = createQaBridge({
+        panel: history ? { project: TEST_PROJECT, revision: 7, state: 'empty', binding: 'bound' } : makeActiveMeeting(),
+        historyItems: history ? [{ meetingId: FU05_CLOSED_HISTORY.meetingId, closedAt: FU05_CLOSED_HISTORY.closedAt!,
+          topic: FU05_CLOSED_HISTORY.topic, seatCount: 2, outcome: null }] : [],
+        readMeeting: () => ({ contractVersion, ok: true, value: FU05_CLOSED_HISTORY }),
+        readStatement: () => read
+      });
+      const controller = createPluginPanelController(env.bridge);
+      await controller.load();
+      if (history) await controller.selectHistoryMeeting(FU05_CLOSED_HISTORY.meetingId);
+      const activeHighlight = () => history
+        ? controller.getState().historyHighlightedStatementId : controller.getState().highlightedStatementId;
+      let now = 0, nextTimer = 0;
+      const timers = new Map<number, { at: number; run(): void }>();
+      const advance = (milliseconds: number) => {
+        now += milliseconds;
+        for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.run(); }
+      };
+      let focused = 'none';
+      const locator = createStatementLocator({
+        locateStatement: id => controller.locateStatement(id),
+        getActiveHighlightId: activeHighlight,
+        clearHighlight: () => controller.clearHighlight(),
+        findTargetElement: id => {
+          const texts = history ? controller.getState().historyStatementTexts : controller.getState().statementTexts;
+          const kind = texts[id]?.statement ? 'body' : 'loading';
+          return { scrollIntoView() {}, focus() { focused = kind; } };
+        },
+        scheduler: {
+          setTimeout(run, delay) { const id = ++nextTimer; timers.set(id, { at: now + delay, run }); return id; },
+          clearTimeout(id) { timers.delete(id); }
+        }
+      });
+      const first = locator.locate(statementId);
+      const second = locator.locate(statementId);
+      try {
+        await setImmediate();
+        advance(2200);
+        t.diagnostic(JSON.stringify({ phase: 'before-origin', history, focused, highlight: activeHighlight() }));
+        assert.equal(activeHighlight(), statementId);
+        assert.equal(focused, 'none');
+        assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes(text), false);
+        resolveRead(response);
+        await Promise.all([first, second]);
+        t.diagnostic(JSON.stringify({ phase: 'after-origin', history, focused, highlight: activeHighlight() }));
+        assert.equal(focused, 'body');
+        assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes(text), true);
+        advance(1799);
+        assert.equal(activeHighlight(), statementId);
+        advance(1);
+        assert.equal(activeHighlight(), null);
+      } finally {
+        resolveRead(response);
+        await Promise.all([first, second]);
+        locator.dispose();
+      }
+    });
+  }
 });

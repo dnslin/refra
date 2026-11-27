@@ -11,7 +11,7 @@ import type {
   MeetingSummary,
   PluginFailureCode,
   PreparationSeat,
-  StatementPage,
+  ProposalStatement,
   StatementsWindow
 } from './shared/plugin-contract.ts';
 import type { ClientError } from './orca-bridge.ts';
@@ -61,6 +61,7 @@ export interface LoadedStatementText {
   suggestion?: string;
   nextOffset: number | null;
   loading: boolean;
+  statement?: ProposalStatement;
   error: ClientError | null;
 }
 
@@ -68,13 +69,6 @@ export interface LoadedFollowupDetail {
   readonly detail?: FollowupDetail;
   readonly question?: string;
   readonly loading: boolean;
-  readonly error: ClientError | null;
-}
-
-export interface LocatedExternalStatement {
-  readonly statementId: string;
-  readonly status: 'loading' | 'ready' | 'error';
-  readonly page: StatementPage | null;
   readonly error: ClientError | null;
 }
 
@@ -104,7 +98,7 @@ export interface MeetingSectionRenderInput {
   readonly meetingFollowupCapability?: FollowupCapability | null;
   readonly activeComposerSourceId?: string | null;
   readonly composerOpen?: boolean;
-  readonly locatedStatement?: LocatedExternalStatement | null;
+  readonly locatedStatement?: string | null;
 }
 
 const TARGET_SPECIFIC_FOLLOWUP_REASONS = new Set<PluginFailureCode>([
@@ -457,7 +451,8 @@ function buildCandidateRevisions(
           agentLabel,
           seatName,
           stance: 'missing',
-          stanceLabel: '未表态'
+          stanceLabel: panel.seatProgress.some((progress) => progress.seatId === seat.seatId && progress.status === 'answered')
+            ? '表态尚未加载' : '未表态'
         };
       }
       const mapped = mapDiscussionStance(voteStmt.stance);
@@ -635,14 +630,6 @@ function buildConclusionViewModel(
 
   if (panel.phase === 'disagreement' || conclusion?.outcome === 'disagreement') {
     const rev = conclusion?.candidateRevision ?? discussion?.candidate.revision;
-    const missingSeats = panel.configuration.seats.filter(
-      (seat) => !relevantDiscussionStmts.some((s) => s.seatId === seat.seatId)
-    );
-    for (const missing of missingSeats) {
-      unresolvedDisagreements.push({
-        text: `${seatDisplayName(missing.seatId)}：尚未形成有效表态记录`
-      });
-    }
     const reachedLimit = isAtDiscussionRoundLimit(
       discussion?.roundNumber,
       panel.configuration.maxDiscussionRounds
@@ -774,13 +761,23 @@ function buildConclusionViewModel(
 }
 
 function renderLocatedExternalStatementSection(
-  located: LocatedExternalStatement | null | undefined,
-  seatById: ReadonlyMap<string, PreparationSeat>,
-  availableAgents: readonly AvailableAgent[],
-  highlightedStatementId: string | null
+  input: MeetingSectionRenderInput,
+  seatById: ReadonlyMap<string, PreparationSeat>
 ): string {
-  if (!located) return '';
-  if (located.status === 'loading') {
+  const statementId = input.locatedStatement;
+  if (!statementId || input.statements.some((stmt) => stmt.statementId === statementId)) return '';
+  const cached = input.statementTexts[statementId];
+  if (cached?.error && !cached.text) {
+    return `<section class="located-statement-box is-error" tabindex="-1" role="alert" aria-label="引用原文读取失败">
+      <div class="located-statement-head">
+        <span>无法读取所引用的原文</span>
+        <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="dismiss-located-statement">关闭</button>
+      </div>
+      <p class="located-statement-err">${escapeHtml(cached.error.message)}</p>
+      <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="load-statement-more" data-statement-id="${escapeHtml(statementId)}">重试</button>
+    </section>`;
+  }
+  if (!cached?.statement) {
     return `<section class="located-statement-box" tabindex="-1" role="status" aria-label="已定位的引用原文">
       <div class="located-statement-head">
         <span>正在读取分页外引用原文…</span>
@@ -788,38 +785,15 @@ function renderLocatedExternalStatementSection(
       </div>
     </section>`;
   }
-  if (located.status === 'error' || !located.page) {
-    return `<section class="located-statement-box is-error" tabindex="-1" role="alert" aria-label="引用原文读取失败">
-      <div class="located-statement-head">
-        <span>无法读取所引用的原文</span>
-        <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="dismiss-located-statement">关闭</button>
-      </div>
-      <p class="located-statement-err">${escapeHtml(located.error?.message ?? '未找到对应发言。')}</p>
-    </section>`;
-  }
-
-  const page = located.page;
-  const seat = seatById.get(page.seatId);
-  const agentId = seat?.agent ?? '';
-  const agentLabel = agentId ? resolveAgentLabel(availableAgents, agentId) : page.seatId;
-  const authorName = seat?.displayName || agentLabel;
-  const isHighlighted = highlightedStatementId === page.statementId;
-
-  return `<section class="located-statement-box${isHighlighted ? ' is-highlighted' : ''}" id="stmt-${escapeHtml(
-    page.statementId
-  )}" tabindex="-1" aria-label="已定位的引用原文">
+  const statement = { ...cached.statement, preview: cached.text };
+  const stmtById = new Map(input.statements.map((stmt) => [stmt.statementId, stmt]));
+  const item = buildStatementViewItem(statement, seatById, stmtById, input);
+  return `<section class="located-statement-box" tabindex="-1" aria-label="已定位的引用原文">
     <div class="located-statement-head">
-      <span>已定位到分页外原文 · ${escapeHtml(authorName)}</span>
+      <span>已定位到分页外原文 · ${escapeHtml(item.authorName)}</span>
       <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="dismiss-located-statement">关闭</button>
     </div>
-    <div class="proposal-text">${escapeHtml(page.text)}</div>
-    ${
-      page.suggestion
-        ? `<div class="proposal-suggestion"><strong>修改建议：</strong><span>${escapeHtml(
-            page.suggestion
-          )}</span></div>`
-        : ''
-    }
+    ${renderProposalStatementCard(item)}
   </section>`;
 }
 
@@ -831,9 +805,6 @@ function renderFollowupsQueueSection(
   const followups = input.followups ?? [];
   const queueItems = followups.filter((item) => item.phase !== 'answered' && item.phase !== 'cancelled');
   const hasLoadError = input.followupsStatus === 'error' && followups.length === 0;
-  if (queueItems.length === 0 && !hasLoadError && !input.followupsNextCursor) {
-    return '';
-  }
 
   if (hasLoadError && input.followupsError && input.followupsError.code !== 'transport_error') {
     return `<div class="timeline-round-group" data-round-group="followups-queue">
@@ -845,7 +816,7 @@ function renderFollowupsQueueSection(
     </div>`;
   }
 
-  if (queueItems.length === 0) return '';
+  if (queueItems.length === 0 && !input.followupsNextCursor) return '';
 
   const cardsHtml = queueItems
     .map((item) => {
@@ -919,12 +890,7 @@ function renderGroupedStatementsSection(
     statements.map((s) => [s.statementId, s])
   );
   const capabilityNoticeHtml = renderMeetingFollowupCapabilityNotice(input);
-  const locatedHtml = renderLocatedExternalStatementSection(
-    input.locatedStatement,
-    seatById,
-    input.availableAgents,
-    input.highlightedStatementId
-  );
+  const locatedHtml = renderLocatedExternalStatementSection(input, seatById);
   const queueHtml = renderFollowupsQueueSection(input, seatById, stmtById);
 
   if (statementsStatus === 'loading' && statements.length === 0) {
@@ -1304,10 +1270,22 @@ export function renderMeetingMainSection(input: MeetingSectionRenderInput): stri
       ? '结论与依据'
       : '候选与结论';
 
+  const hasUnloadedEvidence = panel.conclusion?.statementIds.some(
+    (id) => !input.statements.some((stmt) => stmt.statementId === id)
+  );
+  const evidenceReadNotice = hasUnloadedEvidence
+    ? `<div class="proposal-inline-error" role="status">
+        <span>${escapeHtml(input.statementsError?.message ?? '部分表态依据尚未加载；这不表示成员缺票。')}</span>
+        <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="${input.statementsNextCursor !== null ? 'load-more-statements' : 'reload-statements'}" ${input.statementsLoadingMore || input.statementsStatus === 'loading' ? 'disabled' : ''}>
+          ${input.statementsLoadingMore ? '加载中…' : '加载更多表态依据'}
+        </button>
+      </div>`
+    : '';
   const tabBodyHtml =
     activeTab === 'conclusion'
       ? `<div id="meeting-tabpanel" role="tabpanel" aria-labelledby="tab-conclusion">
           ${renderConclusionPanel(buildConclusionViewModel(input, seatById))}
+          ${evidenceReadNotice}
           ${renderCandidatesSection(candidates)}
         </div>`
       : `<div id="meeting-tabpanel" role="tabpanel" aria-labelledby="tab-discussion">

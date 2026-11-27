@@ -564,4 +564,63 @@ describe('formal Orca plugin panel round-1 proposals & timeline', () => {
     assert.equal(controller.getState().dirty, true);
     assert.equal(controller.getState().draft.topic, '本地未保存的下一场议题草稿');
   });
+
+  it('settles concurrent full-text reads independently', async () => {
+    let resolveFirst!: (value: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    const first = new Promise<unknown>((resolve) => { resolveFirst = resolve; });
+    const second = new Promise<unknown>((resolve) => { resolveSecond = resolve; });
+    const pages: StatementPage[] = [
+      { statementId: 'stmt-parallel-a', seatId: 'seat-arch', inputVersion: 1, kind: 'proposal', text: '第一条完整正文', nextOffset: null },
+      { statementId: 'stmt-parallel-b', seatId: 'seat-agy', inputVersion: 1, kind: 'proposal', text: '第二条完整正文', nextOffset: null }
+    ];
+    const env = createProposalBridge({
+      panel: makeMeetingSnapshot(),
+      statements: () => ({ contractVersion, ok: true, value: { items: pages.map(page => ({ ...page, preview: '预览' })), nextCursor: null } }),
+      readStatement: query => query.statementId === pages[0]!.statementId ? first : second
+    });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    const readA = controller.toggleStatementExpanded(pages[0]!.statementId);
+    const readB = controller.toggleStatementExpanded(pages[1]!.statementId);
+    resolveSecond({ contractVersion, ok: true, value: pages[1] });
+    await readB;
+    resolveFirst({ contractVersion, ok: true, value: pages[0] });
+    await readA;
+    const html = renderPluginPanelView(controller.getState()).bodyHtml;
+    for (const page of pages) {
+      assert.equal(controller.getState().statementTexts[page.statementId]?.loading, false);
+      assert.equal(html.includes(page.text), true);
+    }
+  });
+
+  it('does not overwrite a fresh full-text cache after meeting A to B to A', async () => {
+    let resolveOld!: (value: unknown) => void;
+    let resolveFresh!: (value: unknown) => void;
+    const old = new Promise<unknown>((resolve) => { resolveOld = resolve; });
+    const fresh = new Promise<unknown>((resolve) => { resolveFresh = resolve; });
+    let reads = 0;
+    const page: StatementPage = { statementId: 'stmt-revisited', seatId: 'seat-arch', inputVersion: 1, kind: 'proposal', text: '重新进入后的正文', nextOffset: null };
+    const env = createProposalBridge({
+      panel: makeMeetingSnapshot({ meetingId: 'meeting-a' }),
+      statements: () => ({ contractVersion, ok: true, value: { items: [{ ...page, preview: '预览' }], nextCursor: null } }),
+      readStatement: () => ++reads === 1 ? old : fresh
+    });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    const oldRead = controller.toggleStatementExpanded(page.statementId);
+    env.setPanel(makeMeetingSnapshot({ meetingId: 'meeting-b' }));
+    await controller.reload();
+    env.setPanel(makeMeetingSnapshot({ meetingId: 'meeting-a' }));
+    await controller.reload();
+    const freshRead = controller.toggleStatementExpanded(page.statementId);
+    resolveFresh({ contractVersion, ok: true, value: page });
+    await freshRead;
+    resolveOld({ contractVersion, ok: true, value: { ...page, text: '过期会话正文' } });
+    await oldRead;
+    const html = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(html.includes(page.text), true);
+    assert.equal(html.includes('过期会话正文'), false);
+    assert.equal(controller.getState().statementTexts[page.statementId]?.loading, false);
+  });
 });
