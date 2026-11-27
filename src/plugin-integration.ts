@@ -778,11 +778,11 @@ export function renderIntegrationSettingsSection(
     </div>`;
   }
 
-  return `<details class="integration-advanced-fold" id="integration-settings-section" ${
+  return `<details class="integration-advanced-fold" id="integration-settings-section" data-fold-id="integration-settings" ${
     open ? 'open' : ''
   }>
     <summary class="integration-advanced-summary">
-      <span>高级 · 应用级接入管理</span>
+      <span class="disclosure-summary-left">${renderIcon('chevron', 'disclosure-chevron')}<span>高级 · 应用级接入管理</span></span>
       <span class="stance-pill is-ok">已启用</span>
     </summary>
     <div class="integration-advanced-body">

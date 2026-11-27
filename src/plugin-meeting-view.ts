@@ -321,10 +321,12 @@ export function renderProposalStatementCard(
     <header class="proposal-head">
       <div class="proposal-author-group">
         ${renderAgentBadge(item.agentId, item.agentLabel)}
-        <span class="proposal-author">${escapeHtml(item.authorName || item.agentLabel)}</span>
-        <span class="seat-role-badge ${
-          roleSummary.presetId === 'custom' ? 'is-custom' : ''
-        }">${escapeHtml(roleSummary.badgeLabel)}</span>
+        <div class="proposal-author-text">
+          <span class="proposal-author">${escapeHtml(item.authorName || item.agentLabel)}</span>
+          <span class="proposal-author-role ${
+            roleSummary.presetId === 'custom' ? 'is-custom' : ''
+          }">${escapeHtml(roleSummary.badgeLabel)}</span>
+        </div>
       </div>
       ${kindMetaHtml}
     </header>

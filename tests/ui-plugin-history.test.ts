@@ -651,6 +651,37 @@ describe('formal Orca plugin closed-meeting history entry & read-only replay', (
     assert.equal(errView.bodyHtml.includes('无法读取历史会议'), true);
     assert.equal(errView.bodyHtml.includes('历史索引暂时不可用'), true);
 
+    // Active meeting history notice stays informational without duplicating the topbar return CTA
+    const activeEnv = createHistoryBridge({
+      panel: {
+        project: TEST_PROJECT,
+        revision: 4,
+        state: 'meeting',
+        binding: 'bound',
+        meetingId: 'mtg-active-now',
+        inputVersion: 1,
+        topic: '正在进行的会议',
+        phase: 'proposals_running',
+        dispatchedCount: 2,
+        answeredCount: 0,
+        budget: null,
+        seatProgress: [
+          { seatId: 'seat-arch', status: 'dispatched' },
+          { seatId: 'seat-impl', status: 'dispatched' }
+        ],
+        configurationRevision: 2,
+        configuration: CURRENT_CONFIG
+      },
+      listHistory: () => ({ contractVersion, ok: true, value: { items: [itemA], nextCursor: null } }),
+      readMeeting: () => ({ contractVersion, ok: true, value: DISAGREEMENT_HISTORY_DETAIL })
+    });
+    const activeCtrl = createPluginPanelController(activeEnv.bridge);
+    await activeCtrl.load();
+    await activeCtrl.toggleHistory();
+    const activeHistHtml = renderPluginPanelView(activeCtrl.getState()).bodyHtml;
+    const returnCtaMatches = activeHistHtml.match(/data-action="return-to-current"/g) ?? [];
+    assert.equal(returnCtaMatches.length, 1);
+
     // Retry recovers list
     failList = false;
     await controller.reloadHistoryList();

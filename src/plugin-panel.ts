@@ -2332,7 +2332,9 @@ export function createPluginPanelController(
         role: DEFAULT_ROLE_PRESET.roleText
       };
       state.draft.seats.push(newSeat);
-      state.agentPickerOpen = false;
+      if (state.draft.seats.length >= 12) {
+        state.agentPickerOpen = false;
+      }
       state.dirty = computeDirty(state);
       state.saveError = clearFieldErrorsMatching(state.saveError, (f) => f === 'seats');
       if (state.saveStatus === 'saved' || (state.saveStatus === 'error' && !state.saveError)) {
@@ -2821,20 +2823,32 @@ function renderAgentPicker(state: Readonly<PluginPanelState>): string {
     </div>`;
   }
 
+  const seatCountByAgent = new Map<string, number>();
+  for (const seat of state.draft.seats) {
+    seatCountByAgent.set(seat.agent, (seatCountByAgent.get(seat.agent) ?? 0) + 1);
+  }
+
   return `<div class="agent-picker" id="agent-picker" role="region" aria-label="选择 Agent">
     <div class="agent-picker-head">
-      <span>选择 Orca 可用 Agent（可重复添加多席位）</span>
-      <button type="button" class="orca-icon-btn" data-action="close-agent-picker" aria-label="关闭选择列表">${renderIcon('close')}</button>
+      <span>点选可连续添加多席位（Esc 收起）</span>
+      <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="close-agent-picker" aria-label="关闭选择列表">完成</button>
     </div>
     <div class="agent-picker-grid">
       ${state.availableAgents
-        .map(
-          (agent) => `<button type="button" class="agent-option-btn" data-action="pick-agent" data-agent-id="${escapeHtml(agent.id)}">
+        .map((agent) => {
+          const addedCount = seatCountByAgent.get(agent.id) ?? 0;
+          const trailingHtml =
+            addedCount > 0
+              ? `<span class="agent-count-pill" aria-label="已添加 ${addedCount} 席">${addedCount}</span>`
+              : agent.default
+                ? '<span class="agent-default-tag">默认</span>'
+                : '';
+          return `<button type="button" class="agent-option-btn" data-action="pick-agent" data-agent-id="${escapeHtml(agent.id)}">
             ${renderAgentBadge(agent.id, agent.name)}
             <span class="agent-option-name">${escapeHtml(agent.name)}</span>
-            ${agent.default ? '<span class="agent-default-tag">默认</span>' : ''}
-          </button>`
-        )
+            ${trailingHtml}
+          </button>`;
+        })
         .join('')}
     </div>
   </div>`;
@@ -2940,43 +2954,45 @@ function renderSeatRow(
     hasAnyError ? 'has-error' : ''
   }" data-seat-id="${escapeHtml(seat.seatId)}" data-seat-index="${index}">
     <div class="seat-row-main">
-      <div class="seat-row-identity">
-        ${renderAgentBadge(seat.agent, agentLabel)}
-        <div class="seat-row-text">
-          <div class="seat-row-title-line">
-            <span class="seat-row-name">${escapeHtml(seat.displayName || agentLabel)}</span>
-            <span class="seat-role-badge ${
-              roleSummary.presetId === 'custom' ? 'is-custom' : ''
-            }">${escapeHtml(roleSummary.badgeLabel)}</span>
+      <button type="button" class="seat-row-trigger" data-action="toggle-seat-editor" data-seat-id="${escapeHtml(
+        seat.seatId
+      )}" aria-label="${isExpanded ? '收起席位编辑' : '编辑席位'} ${escapeHtml(
+        seat.displayName || agentLabel
+      )}" title="${isExpanded ? '收起编辑' : '点击编辑名称与角色'}" aria-expanded="${String(
+        isExpanded
+      )}" ${isSaving ? 'disabled' : ''}>
+        <div class="seat-row-identity">
+          ${renderAgentBadge(seat.agent, agentLabel)}
+          <div class="seat-row-text">
+            <div class="seat-row-title-line">
+              <span class="seat-row-name">${escapeHtml(seat.displayName || agentLabel)}</span>
+              <span class="seat-role-badge ${
+                roleSummary.presetId === 'custom' ? 'is-custom' : ''
+              }">${escapeHtml(roleSummary.badgeLabel)}</span>
+              ${
+                agentUnavailable
+                  ? '<span class="seat-warn-badge">当前不可用</span>'
+                  : ''
+              }
+            </div>
             ${
-              agentUnavailable
-                ? '<span class="seat-warn-badge">当前不可用</span>'
+              showAgentTag || roleSummary.previewText
+                ? `<div class="seat-row-sub">${
+                    showAgentTag ? `<span>${escapeHtml(agentLabel)}</span>` : ''
+                  }${
+                    showAgentTag && roleSummary.previewText ? '<span class="stat-sep">·</span>' : ''
+                  }${
+                    roleSummary.previewText
+                      ? `<span class="seat-role-snippet">${escapeHtml(roleSummary.previewText)}</span>`
+                      : ''
+                  }</div>`
                 : ''
             }
           </div>
-          ${
-            showAgentTag || roleSummary.previewText
-              ? `<div class="seat-row-sub">${
-                  showAgentTag ? `<span>${escapeHtml(agentLabel)}</span>` : ''
-                }${
-                  showAgentTag && roleSummary.previewText ? '<span class="stat-sep">·</span>' : ''
-                }${
-                  roleSummary.previewText
-                    ? `<span class="seat-role-snippet">${escapeHtml(roleSummary.previewText)}</span>`
-                    : ''
-                }</div>`
-              : ''
-          }
         </div>
-      </div>
-      <div class="seat-row-actions">
-        <button type="button" class="orca-icon-btn" data-action="toggle-seat-editor" data-seat-id="${escapeHtml(seat.seatId)}" aria-label="${
-          isExpanded ? '收起席位编辑' : '编辑席位'
-        }" title="${isExpanded ? '收起' : '编辑名称与角色'}" aria-expanded="${String(
-          isExpanded
-        )}" ${isSaving ? 'disabled' : ''}>
-          ${renderIcon(isExpanded ? 'close' : 'edit')}
-        </button>
+        ${renderIcon('chevron', `seat-row-chevron ${isExpanded ? 'is-rotated' : ''}`)}
+      </button>
+      <div class="seat-trash-wrap">
         <button type="button" class="orca-icon-btn is-danger" data-action="remove-seat" data-seat-index="${index}" aria-label="删除席位 ${escapeHtml(
           seat.displayName || agentLabel
         )}" title="删除席位" ${isSaving ? 'disabled' : ''}>
@@ -3061,8 +3077,11 @@ function renderConfigurationForm(state: Readonly<PluginPanelState>): string {
       <span class="field-error-slot" data-error-for="topic">${topicErrors}</span>
     </div>
 
-    <details class="constraints-fold" ${constraintsOpen ? 'open' : ''}>
-      <summary>补充约束（选填）</summary>
+    <details class="constraints-fold" data-fold-id="setup-constraints" ${constraintsOpen ? 'open' : ''}>
+      <summary>
+        <span class="disclosure-summary-left">${renderIcon('chevron', 'disclosure-chevron')}<span>补充约束</span></span>
+        <span class="agent-default-tag">选填</span>
+      </summary>
       <div class="field-group constraints-fold-body">
         <textarea class="orca-textarea ${constraintsErrors ? 'is-invalid' : ''}" id="config-constraints" name="constraints" rows="3" placeholder="填写边界条件、技术前提或不可妥协的要求" aria-label="补充约束" aria-invalid="${String(Boolean(constraintsErrors))}" ${isSaving ? 'disabled' : ''}>${escapeHtml(state.draft.constraints)}</textarea>
         <span class="field-error-slot" data-error-for="constraints">${constraintsErrors}</span>
@@ -3086,7 +3105,7 @@ function renderConfigurationForm(state: Readonly<PluginPanelState>): string {
         <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="toggle-agent-picker" aria-expanded="${String(
           state.agentPickerOpen
         )}" ${isSaving || state.draft.seats.length >= 12 ? 'disabled' : ''}>
-          ${renderIcon('plus')}<span>添加席位</span>
+          ${renderIcon('plus')}<span>${state.agentPickerOpen ? '收起选择' : '添加席位'}</span>
         </button>
       </div>
       ${catalogInlineAlert}
@@ -3096,12 +3115,15 @@ function renderConfigurationForm(state: Readonly<PluginPanelState>): string {
     </div>
 
     <div class="setup-submit-row">
-      <button type="button" class="orca-btn orca-btn-outline" data-action="discard-edits" ${
-        !state.dirty || isSaving ? 'disabled' : ''
-      }>${renderIcon('undo')}<span>还原</span></button>
-      <button type="submit" class="orca-btn orca-btn-solid" id="save-config-btn" ${
-        isSaving ? 'disabled' : ''
-      }>${renderIcon('check')}<span>${isSaving ? '保存中…' : '保存配置'}</span></button>
+      <span class="setup-submit-hint">保存后在原终端发起</span>
+      <div class="setup-submit-actions">
+        <button type="button" class="orca-btn orca-btn-ghost" data-action="discard-edits" ${
+          !state.dirty || isSaving ? 'disabled' : ''
+        }>${renderIcon('undo')}<span>还原</span></button>
+        <button type="submit" class="orca-btn orca-btn-solid" id="save-config-btn" ${
+          isSaving ? 'disabled' : ''
+        }>${renderIcon('check')}<span>${isSaving ? '保存中…' : '保存配置'}</span></button>
+      </div>
     </div>
   </form>`;
 }
@@ -3365,8 +3387,8 @@ export function renderPluginPanelView(
         composerOpen: Boolean(state.followupDraft?.open),
         locatedStatement: state.locatedStatement
       }) +
-      `<details class="meeting-config-details" ${keepConfigOpen ? 'open' : ''}>
-        <summary>准备配置</summary>
+      `<details class="meeting-config-details" data-fold-id="meeting-config" ${keepConfigOpen ? 'open' : ''}>
+        <summary><span class="disclosure-summary-left">${renderIcon('chevron', 'disclosure-chevron')}<span>准备配置</span></span></summary>
         ${renderConfigurationForm(state)}
       </details>`;
   } else {

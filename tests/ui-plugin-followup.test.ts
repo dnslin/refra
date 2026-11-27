@@ -275,6 +275,10 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
     assert.equal(openView.composerHtml.includes('引用 架构席位'), true);
     assert.equal(openView.composerHtml.includes('安全席位'), true);
     assert.equal(openView.composerHtml.includes('工程席位'), true);
+    assert.equal(
+      openView.composerHtml.includes('data-action="select-followup-target" data-seat-id="seat-claude-2" aria-pressed="true"'),
+      true
+    );
     // Technical IDs must not appear in visible composer text
     assert.equal(openView.composerHtml.includes(draft1.requestId), false);
 

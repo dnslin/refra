@@ -490,17 +490,29 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
       })()
     : '<strong>已引用所选正式发言</strong>';
 
-  const seatOptionsHtml = seats
+  const targetDisabled = draft.submitting;
+  const seatChipsHtml = seats
     .map((seat) => {
       const roleSummary = formatSeatRoleSummary(seat.role);
+      const isSelected = draft.targetSeatId === seat.seatId;
+      const displayLabel = seat.displayName || seat.agentLabel;
       const showAgent =
         seat.displayName.trim() !== '' && seat.displayName.trim() !== seat.agentLabel.trim();
-      const label = `${seat.displayName || seat.agentLabel}${
-        showAgent ? ` · ${seat.agentLabel}` : ''
-      }（${roleSummary.badgeLabel}）${seat.busy ? ' · 忙碌' : ''}`;
-      return `<option value="${escapeHtml(seat.seatId)}" ${
-        draft.targetSeatId === seat.seatId ? 'selected' : ''
-      }>${escapeHtml(label)}</option>`;
+      const titleText = `${displayLabel}${showAgent ? ` · ${seat.agentLabel}` : ''}（${
+        roleSummary.badgeLabel
+      }）${seat.busy ? ' · 忙碌' : ''}`;
+      return `<button type="button" class="target-seat-chip ${
+        isSelected ? 'is-selected' : ''
+      }" data-action="select-followup-target" data-seat-id="${escapeHtml(
+        seat.seatId
+      )}" aria-pressed="${String(isSelected)}" title="${escapeHtml(titleText)}" ${
+        targetDisabled ? 'disabled' : ''
+      }>
+        ${renderAgentBadge(seat.agentId, seat.agentLabel, true)}
+        <span class="target-seat-name">${escapeHtml(displayLabel)}</span>
+        <span class="target-seat-role">${escapeHtml(roleSummary.badgeLabel)}</span>
+        ${seat.busy ? '<span class="target-seat-busy">忙碌</span>' : ''}
+      </button>`;
     })
     .join('');
 
@@ -531,13 +543,11 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
     ${guardHtml}
     ${errorHtml}
     <div class="composer-quote">${quotePreview}</div>
-    <div class="composer-target-row">
-      <label for="followup-target-seat">点名目标</label>
-      <select class="orca-select" id="followup-target-seat" name="targetSeatId" ${
-        draft.submitting || Boolean(disabledBlockReason) ? 'disabled' : ''
-      }>
-        ${seatOptionsHtml}
-      </select>
+    <div class="composer-target-section">
+      <span class="composer-target-label" id="followup-target-label">点名目标</span>
+      <div class="composer-target-chips" id="followup-target-seat" role="group" aria-labelledby="followup-target-label">
+        ${seatChipsHtml}
+      </div>
     </div>
     <textarea class="orca-textarea composer-textarea" id="followup-question-input" name="question" rows="2" maxlength="${MAX_FOLLOWUP_QUESTION_LENGTH}" aria-label="追问内容" placeholder="输入具体追问内容…" ${
       draft.submitting || Boolean(disabledBlockReason) ? 'disabled' : ''

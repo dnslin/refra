@@ -118,6 +118,13 @@ function mountPluginPanel(): void {
 
   function renderFull(state: Readonly<PluginPanelState>): void {
     const prevScroll = panelBody.scrollTop;
+    const preservedOpenFolds = new Set<string>();
+    for (const fold of panelBody.querySelectorAll('details[data-fold-id][open]')) {
+      const foldId = fold.getAttribute('data-fold-id');
+      if (foldId) {
+        preservedOpenFolds.add(foldId);
+      }
+    }
     const view = renderPluginPanelView(state);
     phasePill.textContent = view.phasePillText;
     phasePill.className = view.phasePillClass;
@@ -129,6 +136,12 @@ function mountPluginPanel(): void {
     diagBtn.classList.toggle('is-active', view.diagnosticsOpen);
     panelBody.innerHTML = view.bodyHtml;
     composerSlot.innerHTML = view.composerHtml;
+    for (const foldId of preservedOpenFolds) {
+      const fold = panelBody.querySelector(`details[data-fold-id="${CSS.escape(foldId)}"]`);
+      if (fold instanceof HTMLDetailsElement && !fold.open) {
+        fold.open = true;
+      }
+    }
     footerDot.className = view.footerDotClass;
     footerHost.textContent = view.footerHostText;
     footerMeta.textContent = view.footerMetaText;
@@ -397,14 +410,44 @@ function mountPluginPanel(): void {
         controller.toggleAgentPicker(false);
         focusSelector('[data-action="toggle-agent-picker"]');
         break;
+      case 'select-followup-target': {
+        const seatId = btn.dataset.seatId;
+        if (seatId) {
+          void controller.setFollowupTargetSeat(seatId);
+        }
+        break;
+      }
+      case 'set-max-rounds': {
+        const raw = btn.dataset.rounds;
+        if (raw) {
+          lastEditedFieldKey = 'maxDiscussionRounds';
+          controller.setMaxDiscussionRounds(raw);
+        }
+        break;
+      }
+      case 'step-max-rounds': {
+        const delta = Number(btn.dataset.delta);
+        if (Number.isInteger(delta) && delta !== 0) {
+          const current = controller.getState().draft.maxDiscussionRounds ?? 3;
+          const next = Math.max(1, Math.min(10, current + delta));
+          lastEditedFieldKey = 'maxDiscussionRounds';
+          controller.setMaxDiscussionRounds(String(next));
+        }
+        break;
+      }
       case 'pick-agent': {
         const agentId = btn.dataset.agentId;
         if (agentId) {
           const added = controller.addSeatFromAgent(agentId);
           if (added) {
-            focusSelector(
-              `[data-seat-id="${CSS.escape(added.seatId)}"] [data-action="toggle-seat-editor"]`
-            );
+            showToast(`已添加席位：${added.displayName}`);
+            if (controller.getState().agentPickerOpen) {
+              focusSelector(`#agent-picker [data-agent-id="${CSS.escape(agentId)}"]`);
+            } else {
+              focusSelector(
+                `[data-seat-id="${CSS.escape(added.seatId)}"] [data-action="toggle-seat-editor"]`
+              );
+            }
           }
         }
         break;
@@ -532,10 +575,6 @@ function mountPluginPanel(): void {
 
   document.addEventListener('change', (event: Event) => {
     const target = event.target;
-    if (target instanceof HTMLSelectElement && target.id === 'followup-target-seat') {
-      void controller.setFollowupTargetSeat(target.value);
-      return;
-    }
     if (
       target instanceof HTMLSelectElement &&
       target.dataset.seatIndex !== undefined &&

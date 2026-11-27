@@ -172,6 +172,9 @@ describe('formal Orca plugin maxDiscussionRounds setting & frozen meeting round 
     assert.equal(defaultView.bodyHtml.includes('讨论设置'), true);
     assert.equal(defaultView.bodyHtml.includes('最多 3 轮'), true);
     assert.equal(defaultView.bodyHtml.includes('首轮独立提案不计入'), true);
+    assert.equal(defaultView.bodyHtml.includes('data-action="set-max-rounds" data-rounds="3" aria-pressed="true"'), true);
+    assert.equal(defaultView.bodyHtml.includes('data-action="step-max-rounds" data-delta="-1"'), true);
+    assert.equal(defaultView.bodyHtml.includes('data-action="step-max-rounds" data-delta="1"'), true);
 
     // Adjust to valid value 6 -> becomes dirty, saves explicit maxDiscussionRounds=6, and survives reload
     controller.setMaxDiscussionRounds('6');

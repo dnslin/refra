@@ -393,10 +393,17 @@ describe('formal Orca plugin panel (decluttered UX, dynamic agent catalog, roles
     assert.equal(initialHtml.includes('自定义'), true);
     assert.equal(initialHtml.includes('安全审计与合规专项检查'), true);
 
-    // Add TWO seats using the SAME Agent (Antigravity)
+    // Add TWO seats using the SAME Agent (Antigravity) while picker stays open for multi-pick
+    controller.toggleAgentPicker(true);
     const seat1 = controller.addSeatFromAgent('antigravity');
+    assert.equal(controller.getState().agentPickerOpen, true);
     const seat2 = controller.addSeatFromAgent('antigravity');
+    assert.equal(controller.getState().agentPickerOpen, true);
     assert.ok(seat1 && seat2);
+    const multiPickHtml = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(multiPickHtml.includes('class="agent-count-pill" aria-label="已添加 2 席">2<'), true);
+    assert.equal(multiPickHtml.includes('class="seat-row-trigger" data-action="toggle-seat-editor"'), true);
+    controller.toggleAgentPicker(false);
     assert.equal(seat1.seatId, 'antigravity-1');
     assert.equal(seat2.seatId, 'antigravity-2');
     assert.equal(seat1.displayName, 'Antigravity');
@@ -898,6 +905,7 @@ describe('formal Orca plugin panel (decluttered UX, dynamic agent catalog, roles
     assert.equal(indexHtml.includes('<h1 class="panel-title">Refra</h1>'), true);
     assert.equal(indexHtml.includes('id="i-agent-antigravity"'), true);
     assert.equal(indexHtml.includes('id="i-agent-generic"'), true);
+    assert.equal(indexHtml.includes('id="i-minus"'), true);
 
     const formalCombined = indexHtml + pluginMain + pluginPanel + pluginRoles + bridgeCode;
     for (const forbidden of [

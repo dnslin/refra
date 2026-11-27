@@ -1244,8 +1244,8 @@ export function renderMeetingMainSection(input: MeetingSectionRenderInput): stri
         : `<div class="member-rows">${seatViewItems.map(renderMeetingSeatRow).join('')}</div>`;
 
   const constraintsHtml = panel.configuration.constraints
-    ? `<details class="constraints-details">
-        <summary>查看补充约束</summary>
+    ? `<details class="constraints-details" data-fold-id="meeting-constraints">
+        <summary><span class="disclosure-summary-left">${renderIcon('chevron', 'disclosure-chevron')}<span>查看补充约束</span></span></summary>
         <pre class="constraints-pre">${escapeHtml(panel.configuration.constraints)}</pre>
       </details>`
     : '';
@@ -1265,9 +1265,8 @@ export function renderMeetingMainSection(input: MeetingSectionRenderInput): stri
       : '首轮提案';
 
   const statsParts: string[] = [
-    `<span>${escapeHtml(stageLabel)}</span>`,
-    `<span class="stat-sep">·</span>`,
-    `<span>已提交 ${panel.answeredCount}/${seats.length}</span>`
+    `<span class="metric-chip">${escapeHtml(stageLabel)}</span>`,
+    `<span class="metric-chip">已提交 ${panel.answeredCount}/${seats.length}</span>`
   ];
   if (
     !isDiscussionStage &&
@@ -1275,27 +1274,27 @@ export function renderMeetingMainSection(input: MeetingSectionRenderInput): stri
     Number.isSafeInteger(frozenMaxRounds) &&
     frozenMaxRounds >= 1
   ) {
-    statsParts.push(`<span class="stat-sep">·</span><span>交叉上限 ${frozenMaxRounds} 轮</span>`);
+    statsParts.push(`<span class="metric-chip">交叉上限 ${frozenMaxRounds} 轮</span>`);
   }
   if (panel.dispatchedCount > 0 || panel.phase === 'awaiting_dispatch') {
-    statsParts.push(`<span class="stat-sep">·</span><span>已派发 ${panel.dispatchedCount}</span>`);
+    statsParts.push(`<span class="metric-chip">已派发 ${panel.dispatchedCount}</span>`);
   }
   if (activeFollowups.length > 0) {
-    statsParts.push(`<span class="stat-sep">·</span><span>${activeFollowups.length} 条追问待答</span>`);
+    statsParts.push(`<span class="metric-chip">${activeFollowups.length} 条追问待答</span>`);
   }
   if (isDiscussionStage && panel.discussion) {
     const roundBudgetLimit = getDiscussionRoundBudgetLimit(panel.discussion);
     statsParts.push(
-      `<span class="stat-sep">·</span><span>本轮预算 ${panel.discussion.reservedCount}/${roundBudgetLimit}</span>`
+      `<span class="metric-chip">本轮预算 ${panel.discussion.reservedCount}/${roundBudgetLimit}</span>`
     );
     if (panel.budget) {
       statsParts.push(
-        `<span class="stat-sep">·</span><span>累计预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}</span>`
+        `<span class="metric-chip">累计预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}</span>`
       );
     }
   } else if (panel.budget) {
     statsParts.push(
-      `<span class="stat-sep">·</span><span>预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}</span>`
+      `<span class="metric-chip">预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}</span>`
     );
   }
 

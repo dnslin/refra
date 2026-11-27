@@ -27,6 +27,12 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => HTML_ESCAPE_MAP[char] ?? char);
 }
 
+function renderIcon(name: string, cls = ''): string {
+  return `<svg class="icon ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+}
+
+const ROUND_PRESET_VALUES = [1, 2, 3, 5] as const;
+
 /**
  * 严格校验用户输入的最多交叉讨论轮数：仅接受十进制整数且在 [min, max] 范围内。
  * 绝不静默截断小数或钳位越界值，避免误导用户。
@@ -119,12 +125,24 @@ export function renderDiscussionSettingsFold(input: DiscussionSettingsFoldInput)
   const hasError = input.errorHtml.length > 0;
   const summaryBadge =
     input.effectiveValue !== null ? `最多 ${input.effectiveValue} 轮` : '需修正';
+  const decDisabled = input.disabled || (input.effectiveValue !== null && input.effectiveValue <= min);
+  const incDisabled = input.disabled || (input.effectiveValue !== null && input.effectiveValue >= max);
+
+  const presetsHtml = ROUND_PRESET_VALUES.filter((val) => val >= min && val <= max)
+    .map(
+      (val) => `<button type="button" class="round-preset-btn ${
+        input.effectiveValue === val ? 'is-active' : ''
+      }" data-action="set-max-rounds" data-rounds="${val}" aria-pressed="${String(
+        input.effectiveValue === val
+      )}" ${input.disabled ? 'disabled' : ''}>${val} 轮</button>`
+    )
+    .join('');
 
   return `<details class="constraints-fold discussion-settings-fold" ${
     input.open || hasError ? 'open' : ''
-  }>
+  } data-fold-id="discussion-settings">
     <summary class="discussion-settings-summary">
-      <span>讨论设置</span>
+      <span class="disclosure-summary-left">${renderIcon('chevron', 'disclosure-chevron')}<span>讨论设置</span></span>
       <span class="discussion-settings-value ${hasError ? 'is-invalid' : ''}" id="discussion-rounds-summary">${escapeHtml(
         summaryBadge
       )}</span>
@@ -132,13 +150,24 @@ export function renderDiscussionSettingsFold(input: DiscussionSettingsFoldInput)
     <div class="field-group constraints-fold-body">
       <div class="round-limit-row">
         <label class="field-label" for="config-max-rounds">最多交叉讨论轮数</label>
-        <input class="orca-input round-limit-input ${hasError ? 'is-invalid' : ''}" id="config-max-rounds" name="${escapeHtml(
-          input.fieldName
-        )}" type="number" inputmode="numeric" min="${min}" max="${max}" step="1" value="${escapeHtml(
-          input.rawInputValue
-        )}" aria-describedby="config-max-rounds-help" aria-invalid="${String(hasError)}" ${
-          input.disabled ? 'disabled' : ''
-        }>
+        <div class="round-stepper" role="group" aria-label="增减最多交叉讨论轮数">
+          <button type="button" class="round-stepper-btn" data-action="step-max-rounds" data-delta="-1" aria-label="减少 1 轮" ${
+            decDisabled ? 'disabled' : ''
+          }>${renderIcon('minus')}</button>
+          <input class="orca-input round-limit-input ${hasError ? 'is-invalid' : ''}" id="config-max-rounds" name="${escapeHtml(
+            input.fieldName
+          )}" type="number" inputmode="numeric" min="${min}" max="${max}" step="1" value="${escapeHtml(
+            input.rawInputValue
+          )}" aria-describedby="config-max-rounds-help" aria-invalid="${String(hasError)}" ${
+            input.disabled ? 'disabled' : ''
+          }>
+          <button type="button" class="round-stepper-btn" data-action="step-max-rounds" data-delta="1" aria-label="增加 1 轮" ${
+            incDisabled ? 'disabled' : ''
+          }>${renderIcon('plus')}</button>
+        </div>
+      </div>
+      <div class="round-controls-row">
+        <div class="round-presets" role="group" aria-label="常用轮数快选">${presetsHtml}</div>
       </div>
       <p class="field-help" id="config-max-rounds-help">首轮独立提案不计入；仅作本场讨论轮数上限，不等于模型调用预算。</p>
       <span class="field-error-slot" data-error-for="${escapeHtml(input.fieldName)}">${

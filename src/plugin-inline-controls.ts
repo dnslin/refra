@@ -10,6 +10,8 @@ export interface InlinePatchElement {
   textContent: string | null;
   innerHTML: string;
   disabled?: boolean;
+  value?: string;
+  getAttribute?(name: string): string | null;
   readonly classList: {
     remove(token: string): void;
     toggle(token: string, force?: boolean): boolean;
@@ -109,10 +111,10 @@ export function syncPanelInlineControls(
     if (editedFieldKey === 'maxDiscussionRounds') {
       const summaryEl = doc.getElementById('discussion-rounds-summary');
       const roundInput = doc.getElementById('config-max-rounds');
+      const effectiveRounds = state.maxRoundsError ? null : (state.draft.maxDiscussionRounds ?? 3);
       if (summaryEl) {
-        summaryEl.textContent = state.maxRoundsError
-          ? '需修正'
-          : `最多 ${state.draft.maxDiscussionRounds ?? 3} 轮`;
+        summaryEl.textContent =
+          effectiveRounds === null ? '需修正' : `最多 ${effectiveRounds} 轮`;
         summaryEl.classList.toggle('is-invalid', Boolean(state.maxRoundsError));
       }
       if (slot) {
@@ -120,8 +122,26 @@ export function syncPanelInlineControls(
         slot.classList.toggle('has-error', Boolean(state.maxRoundsError));
       }
       if (roundInput) {
+        if ('value' in roundInput && roundInput.value !== state.maxRoundsInput) {
+          roundInput.value = state.maxRoundsInput;
+        }
         roundInput.classList.toggle('is-invalid', Boolean(state.maxRoundsError));
         roundInput.setAttribute('aria-invalid', String(Boolean(state.maxRoundsError)));
+      }
+      for (const presetBtn of doc.querySelectorAll('[data-action="set-max-rounds"]')) {
+        const presetRaw = presetBtn.getAttribute?.('data-rounds');
+        const isActive = effectiveRounds !== null && presetRaw === String(effectiveRounds);
+        presetBtn.classList.toggle('is-active', isActive);
+        presetBtn.setAttribute('aria-pressed', String(isActive));
+      }
+      const isSaving = state.saveStatus === 'saving';
+      const decBtn = doc.querySelector('[data-action="step-max-rounds"][data-delta="-1"]');
+      if (decBtn && 'disabled' in decBtn) {
+        decBtn.disabled = isSaving || (effectiveRounds !== null && effectiveRounds <= 1);
+      }
+      const incBtn = doc.querySelector('[data-action="step-max-rounds"][data-delta="1"]');
+      if (incBtn && 'disabled' in incBtn) {
+        incBtn.disabled = isSaving || (effectiveRounds !== null && effectiveRounds >= 10);
       }
     }
 

@@ -149,8 +149,8 @@ export function renderHistoryTopBar(input: HistoryTopBarInput): string {
 
 export function renderHistoryActiveMeetingNotice(): string {
   return `<section class="history-active-notice" role="status">
+    ${renderIcon('info')}
     <span>当前有活动会议进行中，回看历史不会影响当前运行。</span>
-    <button type="button" class="source-jump-link" data-action="return-to-current">返回当前会议</button>
   </section>`;
 }
 
