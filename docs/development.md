@@ -72,6 +72,34 @@ Refra首版最终检查：**227/227通过，零失败、零跳过**；类型检�
 - 发生unknown或身份/用户修改冲突时停止，不重装、删除marker、复制授权或回滚历史来绕过。恢复运行来源、用户级文件写入和历史删除仍按具体批准范围执行。
 - 正式安装不等于公开发布。release-entry基于已提交HEAD，不能以未提交工作树冒充；commit、push、tag、catalog变更按用户明确要求执行。
 
+### 无 Actions 的本机发行
+
+Git URL安装优先选择最新的 `vX.Y.Z` 标签，没有标签时才使用默认分支。标签必须指向根目录包含 `worker.mjs`、已编译的 `index.html`、assets、共享Node chunks及其余运行文件的发行提交，不能直接打在源码提交上。GitHub Actions和GitHub Release页面都不是安装前提。
+
+先完成源码修改、类型检查与隔离构建，并以实际输出的包目录运行针对性包测试。确认源码已提交后，在另一个Git目录创建发行提交；`main`不提交dist，也不切换成构建产物。以下命令在源码仓库运行，`PACKAGE`填写本次隔离构建输出的绝对路径，`VERSION`必须等于包清单的version：
+
+```sh
+VERSION=0.1.0
+PACKAGE=/absolute/path/from/isolated-build
+REFRA_TEST_PACKAGE="$PACKAGE" node --test --test-name-pattern='^package ' tests/plugin-integration-package.test.ts
+RELEASE=$(mktemp -d "$PWD/.orca/refra-release-XXXXXX")
+git clone --no-checkout . "$RELEASE"
+git -C "$RELEASE" branch -m release
+git -C "$RELEASE" remote set-url origin "$(git remote get-url origin)"
+cp -R "$PACKAGE/." "$RELEASE/"
+cp .gitignore "$RELEASE/"
+git -C "$RELEASE" add -A
+git -C "$RELEASE" commit -m "release: Refra v$VERSION" -m "Source: $(git rev-parse HEAD)"
+orca plugin release-entry "$RELEASE" --json
+git -C "$RELEASE" tag -a "v$VERSION" -m "Refra v$VERSION"
+git fetch "$RELEASE" "refs/tags/v$VERSION:refs/tags/v$VERSION"
+git push --atomic origin main "refs/tags/v$VERSION"
+```
+
+上述Git提交、标签和推送是显式发布操作，执行前按当次范围批准。只有前一步成功后才继续，不覆盖已有版本标签；后续更新使用新的version和标签。发行提交以前述源码HEAD为父提交，但它的文件树只包含完整包，因此源码分支不受影响。未批准推送时只保留本地候选，不宣称URL已经修复。
+
+推送后运行 `orca plugin install https://github.com/dnslin/refra --json` 做预检。预期返回所发版本的 `approval_required`；不带批准指纹不会安装或替换已运行插件。真实安装、Worker启动和共享技能启用仍须分别批准。
+
 ## 仓库卫生
 
 依赖、dist、.orca、.local、环境文件、密钥及本机回执不提交；保留锁文件与可复现的测试夹具。提交前核对暂存清单、秘密/个人路径、文档链接、类型、测试及实际隔离包。tasks最终保持空目录，不把本机派工材料重新加入发布源码。
