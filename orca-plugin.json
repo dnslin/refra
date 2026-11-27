@@ -1,0 +1,21 @@
+{
+  "manifestVersion": 2,
+  "id": "refra",
+  "name": "Refra",
+  "version": "0.1.0",
+  "description": "应用级Refra会议、独立提案、交叉讨论与定向追问。",
+  "engines": { "orca": ">=1.4.272" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "storage:own" },
+    { "kind": "terminal:send" }
+  ],
+  "contributes": {
+    "panels": [{ "id": "refra", "title": "Refra", "icon": "bot", "entry": "index.html", "ui": "html" }],
+    "events": [{ "on": "workspace.changed" }],
+    "statusBarItems": [{ "id": "refra", "text": "Refra · 用户级接入未启用", "icon": "bot" }]
+  }
+}

@@ -1,0 +1,38 @@
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# pnpm 依赖与本地缓存；pnpm-lock.yaml 必须保留
+node_modules/
+.pnpm-store/
+.vite/
+
+# 构建产物、测试报告与类型缓存
+dist/
+coverage/
+test-results/
+playwright-report/
+*.tsbuildinfo
+
+# 本地环境与私钥；保留不含秘密的配置模板
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+
+# Orca 生成类型、实验状态及本机归档
+.orca/
+.local/
+
+# 本机 Agent 权限配置
+.claude/settings.local.json
+
+# 包管理器调试日志
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# 不忽略源码、迁移后回归夹具、正式文档或 pnpm 锁文件
