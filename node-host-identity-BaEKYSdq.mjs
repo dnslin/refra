@@ -1,0 +1,136 @@
+import { _ as record } from "./node-host-protocol-B60kM4TM.mjs";
+import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+// src/plugin/host-identity.ts
+function hasRun(actor) {
+	return actor.runId !== void 0;
+}
+var hostId = (value) => typeof value === "string" && /^[a-zA-Z0-9_:-]{1,160}$/.test(value);
+function repositorySelector(repoId) {
+	return typeof repoId === "string" && /^[a-zA-Z0-9_-]{1,155}$/.test(repoId) ? `repo:${repoId}` : null;
+}
+async function identifyLocalHost(handle, query) {
+	if (!handle || !/^term_[a-zA-Z0-9-]+$/.test(handle)) throw new Error("缺少原终端的 ORCA_TERMINAL_HANDLE。");
+	const [terminalReply, worktreeReply] = await Promise.all([query([
+		"terminal",
+		"show",
+		"--terminal",
+		handle
+	]), query(["worktree", "current"])]);
+	const terminal = record(record(terminalReply)?.terminal);
+	const worktree = record(record(worktreeReply)?.worktree);
+	const workspaceId = record(worktree?.address)?.worktree;
+	const projectId = repositorySelector(worktree?.repoId);
+	if (!worktree || worktree.hostId !== "local" || worktree.isMainWorktree !== true || !projectId || worktree.projectId !== projectId || !hostId(workspaceId) || typeof worktree.path !== "string" || !isAbsolute(worktree.path) || terminal?.handle !== handle || terminal.executionHostId !== "local" || terminal.connected !== true || terminal.orphaned || !hostId(terminal.incarnationId) || typeof terminal.worktreePath !== "string" || !isAbsolute(terminal.worktreePath) || terminal.worktreeId !== worktree.id && terminal.worktreeId !== workspaceId) throw new Error("终端实例或工作区无法核实；本批仅支持项目的本地主工作区。");
+	const root = await realpath(worktree.path);
+	if (root !== await realpath(terminal.worktreePath)) throw new Error("当前目录所属工作区与终端工作区不一致。");
+	return {
+		projectId,
+		workspaceId,
+		root,
+		handle,
+		incarnationId: terminal.incarnationId
+	};
+}
+async function currentCoordinatorRun(handle, query) {
+	const current = record(await query([
+		"orchestration",
+		"run-current",
+		"--from",
+		handle,
+		"--full"
+	]));
+	if (current?.run === null) return null;
+	const run = record(current?.run);
+	if (!hostId(run?.id) || run.coordinator_handle !== handle || run.legacy || run.closed_at) throw new Error("原终端没有合法的协调者 Run，或 --full 回执不匹配。");
+	const confirmed = record(record(await query([
+		"orchestration",
+		"run-show",
+		"--id",
+		run.id,
+		"--full"
+	]))?.run);
+	if (confirmed?.id !== run.id || confirmed.coordinator_handle !== handle || confirmed.legacy || confirmed.closed_at) throw new Error("当前 Run 的协调者或状态已变化。");
+	return {
+		id: run.id,
+		objective: confirmed.objective,
+		legacy: confirmed.legacy
+	};
+}
+async function verifyLocalHost(actor, query) {
+	try {
+		const terminal = record(record(await query([
+			"terminal",
+			"show",
+			"--terminal",
+			actor.handle
+		]))?.terminal);
+		if (!terminal || terminal.handle !== actor.handle || terminal.incarnationId !== actor.incarnationId || terminal.executionHostId !== "local" || terminal.connected !== true || terminal.orphaned || typeof terminal.worktreePath !== "string" || !isAbsolute(terminal.worktreePath)) return "expired";
+		return await realpath(terminal.worktreePath) === actor.root ? "bound" : "expired";
+	} catch {
+		return "unverified";
+	}
+}
+async function verifyHost(actor, query) {
+	try {
+		const [terminal, runReply] = await Promise.all([verifyLocalHost(actor, query), query([
+			"orchestration",
+			"run-show",
+			"--id",
+			actor.runId,
+			"--full"
+		])]);
+		if (terminal === "unverified") return terminal;
+		const run = record(record(runReply)?.run);
+		if (run?.id !== actor.runId || run.coordinator_handle !== actor.handle || run.legacy || run.closed_at) return "expired";
+		return terminal;
+	} catch {
+		return "unverified";
+	}
+}
+async function recoveryTerminal(actor, query) {
+	const terminal = record(record(await query([
+		"terminal",
+		"show",
+		"--terminal",
+		actor.handle
+	]))?.terminal);
+	if (terminal?.handle !== actor.handle || terminal.incarnationId !== actor.incarnationId || terminal.executionHostId !== "local" || terminal.worktreeId !== actor.workspaceId && terminal.worktreeId !== `${actor.projectId.slice(5)}::${actor.root}` || typeof terminal.worktreePath !== "string" || !isAbsolute(terminal.worktreePath) || await realpath(terminal.worktreePath) !== actor.root) return;
+	return terminal;
+}
+async function verifyRecoveryCaller(actor, query) {
+	try {
+		const terminal = await recoveryTerminal(actor, query);
+		if (terminal?.connected !== true || terminal.writable !== true || terminal.orphaned !== false) return;
+		const run = await currentCoordinatorRun(actor.handle, query);
+		if (actor.runId === void 0 && run === null) return { objective: void 0 };
+		if (run && run.id.startsWith("run_") && actor.runId === run.id && (run.legacy === 0 || run.legacy === false)) return { objective: run.objective };
+	} catch {
+		return;
+	}
+}
+async function verifyRecoveryClosure(owner, query) {
+	try {
+		const terminal = await recoveryTerminal(owner, query);
+		if (terminal?.connected === true || terminal?.writable === true) return { state: "live" };
+		if (terminal?.connected === false && terminal.writable === false && terminal.orphaned === true && record(terminal.exitCause)?.kind === "operator_close") {
+			const run = record(record(await query([
+				"orchestration",
+				"run-show",
+				"--id",
+				owner.runId,
+				"--full"
+			]))?.run);
+			const generation = run?.consumer_generation;
+			if (run?.id === owner.runId && run.coordinator_handle === null && (run.legacy === 0 || run.legacy === false) && typeof generation === "number" && Number.isSafeInteger(generation) && generation > 0) return {
+				state: "closed",
+				exitCause: "operator_close",
+				consumerGeneration: generation
+			};
+		}
+	} catch {
+		return { state: "unverified" };
+	}
+	return { state: "unverified" };
+}
+export { verifyHost as a, verifyRecoveryClosure as c, repositorySelector as i, hasRun as n, verifyLocalHost as o, identifyLocalHost as r, verifyRecoveryCaller as s, currentCoordinatorRun as t };
