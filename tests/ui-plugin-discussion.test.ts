@@ -1000,4 +1000,37 @@ describe('formal Orca plugin cross-discussion, candidate revisions & evidence-ba
       assert.equal(block.includes('overflow-wrap: anywhere;'), true, `${selector} must prevent narrow overflow`);
     }
   });
+
+  it('distinguishes paginated vote evidence from missing votes and can read it from the conclusion tab', async () => {
+    const round = makeDiscussionRound();
+    const votes: StatementsWindow['items'] = TEST_CONFIG.seats.map((seat, index) => ({
+      statementId: `vote-${index}`, seatId: seat.seatId, inputVersion: 2,
+      kind: 'discussion', stance: index === 2 ? 'object' : 'endorse',
+      roundId: round.roundId, candidateId: round.candidate.candidateId,
+      candidateRevision: round.candidate.revision, preview: index === 2 ? '第三席的真实反对依据' : '明确支持'
+    }));
+    const conclusion: MeetingConclusion = { roundId: round.roundId, candidateId: round.candidate.candidateId,
+      candidateRevision: round.candidate.revision, inputVersion: 2, outcome: 'disagreement',
+      statementIds: votes.map(vote => vote.statementId) };
+    const env = createDiscussionBridge({
+      panel: makeMeetingSnapshot({ phase: 'disagreement', inputVersion: 2, discussion: round, conclusion }),
+      statements: query => ({ contractVersion, ok: true, value: query.after === undefined
+        ? { items: [...ROUND_1_PROPOSALS, ...votes.slice(0, 2)], nextCursor: 5 }
+        : { items: [votes[2]!], nextCursor: null } })
+    });
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    controller.setMeetingTab('conclusion');
+    let html = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(html.includes('表态尚未加载'), true);
+    assert.equal(html.includes('尚未形成有效表态记录'), false);
+    assert.equal(html.includes('data-action="load-more-statements"'), true);
+    assert.equal(html.includes('已达成全员共识'), false);
+    await controller.loadMoreStatements();
+    html = renderPluginPanelView(controller.getState()).bodyHtml;
+    assert.equal(html.includes('第三席的真实反对依据'), true);
+    assert.equal(html.includes('表态尚未加载'), false);
+    assert.equal(html.includes('加载更多表态依据'), false);
+    assert.equal(html.includes('已达成全员共识'), false);
+  });
 });
