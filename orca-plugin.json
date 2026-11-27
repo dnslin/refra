@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "refra",
   "name": "Refra",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "让原终端Agent主持多席位讨论，在Orca侧栏查看独立提案、交叉评审与引用追问。",
   "repository": "https://github.com/dnslin/refra",
   "homepage": "https://github.com/dnslin/refra",
