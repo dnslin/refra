@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import type { ConfigurationSnapshot, HostAction, HostReceipt, PluginResult } from '../src/shared/plugin-contract.ts'
+import type { ConfigurationSnapshot, HostAction, HostReceipt, PluginResult, PreparationConfiguration } from '../src/shared/plugin-contract.ts'
 import { identifyHost } from '../src/plugin/host-identity.ts'
 import { resolveCreateHost } from '../src/plugin/host-bootstrap.ts'
 import type { OrcaQuery } from '../src/plugin/host-identity.ts'
 import { createHostService, discoverScopes } from '../src/plugin/host-service.ts'
-import { deliveryName, plainDirectory, publishDelivery, readDelivery, regularDatabase, removeDelivery, takeGrant } from '../src/plugin/host-protocol.ts'
+import { deliveryName, listDeliveries, maximumDeliveryBytes, plainDirectory, publishDelivery, readDelivery, regularDatabase, removeDelivery, takeGrant } from '../src/plugin/host-protocol.ts'
 import type { HostCommand, ReceiptEnvelope } from '../src/plugin/host-protocol.ts'
 import { MeetingStore, probeSQLite } from '../src/plugin/meeting-store.ts'
 import { applicationState } from './fixtures/application-state.ts'
@@ -89,7 +89,7 @@ test('a SQLite failure writing the create receipt rolls back both meeting and bi
   } finally { database.close(); store.close() }
 })
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, configuration?: PreparationConfiguration) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'refra-test-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   const actor = { ...original, root }
@@ -116,7 +116,7 @@ async function fixture(t: TestContext) {
   const config = () => ({
     project: { hostId: 'local', projectId: scope.projectId, workspaceId: scope.workspaceId, workspaceName: 'Fixture' },
     revision,
-    configuration: { topic: '  讨论事务  ', constraints: '\n😀', ...(maxDiscussionRounds === undefined ? {} : { maxDiscussionRounds }), seats: [
+    configuration: configuration ?? { topic: '  讨论事务  ', constraints: '\n😀', ...(maxDiscussionRounds === undefined ? {} : { maxDiscussionRounds }), seats: [
       { seatId: 'a', agent: 'codex', role: '提案', displayName: 'A' },
       { seatId: 'b', agent: 'codex', role: '评审', displayName: 'B' },
     ] },
@@ -223,6 +223,82 @@ test('exact revision builds an actual zero-dispatch snapshot; close is idempoten
     assert.equal(next.value.configuration.maxDiscussionRounds, 8)
     assert.deepEqual(store.meeting(close.meetingId)?.configuration, created.value.configuration)
   } finally { store.close() }
+})
+
+for (const [label, text] of [['Han', (length: number) => '汉'.repeat(length)],
+  ['JSON escapes', (length: number) => '\u0001'.repeat(length - 2) + '"\\']] as const) {
+  test(`maximum twelve-seat ${label} history commits, publishes and leaves no pending inbox`, async t => {
+    const configuration: PreparationConfiguration = { topic: text(512), constraints: text(4096), seats: Array.from({ length: 12 }, (_, index) => ({
+      seatId: `seat_${index}`, displayName: text(80), role: text(1024), agent: 'codex',
+    })) }
+    const f = await fixture(t, configuration)
+    const created = await f.deliver(f.command('maximum-create', { operation: 'create', configurationRevision: 3, requestId: 'maximum-create' }))
+    assert.ok(created.ok && created.value.state === 'meeting')
+    const meetingId = created.value.meetingId, hostSummary = text(4000)
+    const closed = await f.deliver(f.command('maximum-close', { operation: 'close', meetingId, hostSummary }))
+    assert.ok(closed.ok && closed.value.state === 'closed')
+    const command = f.command('maximum-history', { operation: 'history', meetingId }), name = deliveryName(command)
+    await publishDelivery(f.dirs.inbox, name, command)
+    const service = f.service()
+    await service.consume(f.scope, () => true)
+    await service.consume(f.scope, () => true)
+    await service.consume(f.scope, () => true)
+    const wire = await readFile(join(f.dirs.receipts, name))
+    assert.ok(wire.length > 64 * 1024 && wire.length <= maximumDeliveryBytes)
+    const receipt = await readDelivery(f.dirs.receipts, name) as ReceiptEnvelope
+    assert.ok(receipt.result.ok && receipt.result.value.state === 'history')
+    assert.deepEqual(receipt.result.value.configuration, { ...configuration, maxDiscussionRounds: 3 })
+    assert.equal(receipt.result.value.hostSummary, hostSummary)
+    assert.equal(receipt.result.value.topic, configuration.topic)
+    assert.deepEqual(await listDeliveries(f.dirs.inbox), [])
+    const store = new MeetingStore(sqlite, await regularDatabase(f.dirs.state), f.scope, true)
+    try { assert.deepEqual(store.receipt(command), receipt.result) } finally { store.close() }
+  })
+}
+
+test('delivery cap includes repeated catalog IDs, nested JSON, candidate and source IDs, and rejects overflow', async t => {
+  const f = await fixture(t), name = deliveryName(f.command('capacity', stateAction))
+  // One installed Agent ID can occupy almost the entire bounded 1 MiB catalog response.
+  const agent = '"'.repeat((1024 * 1024 - 128) / 2)
+  const text = (length: number) => '\u0001'.repeat(length - 2) + '"\\'
+  const configuration: PreparationConfiguration = { topic: text(512), constraints: text(4096), seats: Array.from({ length: 12 }, (_, index) => ({
+    seatId: `s${index}`.padEnd(64, '_'), displayName: text(80), role: text(1024), agent,
+  })) }
+  const candidate = { candidateId: 'c'.repeat(64), revision: Number.MAX_SAFE_INTEGER, inputVersion: 1, text: text(4000),
+    sourceStatementIds: Array.from({ length: 20 }, (_, index) => `source${index}`.padEnd(64, '_')) }
+  const history: ReceiptEnvelope = { commandId: 'capacity', result: { contractVersion: 1, ok: true, value: {
+    state: 'history', meetingId: 'm'.repeat(64), inputVersion: 1, topic: configuration.topic, configurationRevision: 3, configuration,
+    phase: 'consensus', dispatchedCount: 12, answeredCount: 12, closedAt: Date.now(), hostSummary: text(4000),
+    seatProgress: configuration.seats.map(seat => ({ seatId: seat.seatId, status: 'answered' })),
+    budget: { callLimit: Number.MAX_SAFE_INTEGER, concurrencyLimit: 12, reservedCount: 24 },
+    discussion: { roundId: 'r'.repeat(64), roundNumber: 10, additionalCallLimit: 12, concurrencyLimit: 12, reservedCount: 12, candidate },
+    conclusion: { roundId: 'r'.repeat(64), candidateId: candidate.candidateId, candidateRevision: candidate.revision,
+      inputVersion: 1, outcome: 'consensus', statementIds: candidate.sourceStatementIds.slice(0, 12) },
+  } } }
+  assert.ok(Buffer.byteLength(JSON.stringify(history)) > 12 * (1024 * 1024 - 128))
+  await publishDelivery(f.dirs.receipts, name, history)
+  assert.deepEqual(await readDelivery(f.dirs.receipts, name), history)
+  await removeDelivery(f.dirs.receipts, name)
+  const grant: ReceiptEnvelope = { commandId: 'capacity', result: { contractVersion: 1, ok: true,
+    value: { state: 'claimed', attemptId: 'attempt', executionGranted: false } }, grant: {
+    meetingId: 'meeting', inputVersion: 1, seatId: configuration.seats[0].seatId, attemptId: 'attempt', agent, dispatchName: 'refra-attempt',
+    spec: JSON.stringify({ topic: configuration.topic, constraints: configuration.constraints, seat: configuration.seats[0], candidate,
+      materials: [{ statementId: 'source', seatId: 'seat', text: text(4000) }], confirmedScope: text(1200), question: text(2000) }),
+  } }
+  await publishDelivery(f.dirs.receipts, name, grant)
+  assert.deepEqual(await readDelivery(f.dirs.receipts, name), grant)
+  await removeDelivery(f.dirs.receipts, name)
+  const bounded: ReceiptEnvelope = { commandId: 'capacity', result: { contractVersion: 1, ok: false,
+    error: { code: 'protocol_invalid', message: '' } } }
+  assert.ok(!bounded.result.ok)
+  bounded.result.error.message = 'x'.repeat(maximumDeliveryBytes - Buffer.byteLength(JSON.stringify(bounded)))
+  await publishDelivery(f.dirs.receipts, name, bounded)
+  assert.deepEqual(await readDelivery(f.dirs.receipts, name), bounded)
+  await removeDelivery(f.dirs.receipts, name)
+  bounded.result.error.message += 'x'
+  await assert.rejects(publishDelivery(f.dirs.receipts, name, bounded), /协议文件超过/)
+  await writeFile(join(f.dirs.receipts, name), JSON.stringify(bounded))
+  await assert.rejects(readDelivery(f.dirs.receipts, name), /大小不合规/)
 })
 
 test('a started meeting cannot be closed under the zero-dispatch rule', async t => {

@@ -9,6 +9,7 @@ import type { TestContext } from 'node:test'
 import { applyUserInstallation, planUserInstallation } from '../src/plugin/user-integration.ts'
 import type { InstallationInput, InstallationPlan } from '../src/plugin/user-integration.ts'
 import { readOwnedFile, resolveSkillEntry } from '../src/plugin/skill-entry.ts'
+import { maximumDeliveryBytes } from '../src/plugin/host-protocol.ts'
 
 const repo = resolve(import.meta.dirname, '..')
 const limit = 64 * 1024
@@ -48,7 +49,7 @@ async function fixture(t: TestContext) {
     const [command, ...args] = metadata.launcherArgv
     // The project's ES2022 lib lacks Promise.withResolvers; keep the native callback bridge without changing tsconfig.
     return new Promise<ClientResult>(complete => {
-      execFile(command!, [...args, ...operationArgs], { cwd: project, timeout: 35_000, maxBuffer: 1024 * 1024,
+      execFile(command!, [...args, ...operationArgs], { cwd: project, timeout: 35_000, maxBuffer: 8 * maximumDeliveryBytes,
         env: { HOME: home, ORCA_CLI_COMMAND: cli, EXPECTED_CONTEXT: plan.runtime.metadataPath, CORE_TRACE: trace, STATUS_TRACE: join(root, 'status-calls'), HANG_STATUS: hangStatus ? '1' : '0' } },
       (error, stdout, stderr) => complete({ code: error ? error.code ?? null : 0, signal: error?.signal ?? null, stdout, stderr }))
     })
@@ -114,6 +115,23 @@ test('independent skill-client forwards successful stdout and stderr exactly', a
   assert.equal(await readFile(f.trace, 'utf8'), 'core\n')
 })
 
+test('independent skill-client preserves complete legal history stdout larger than 64 KiB', async t => {
+  const f = await fixture(t)
+  const configuration = { topic: '议'.repeat(512), constraints: '约'.repeat(4096), seats: Array.from({ length: 12 }, (_, index) => ({
+    seatId: `seat_${index}`, displayName: '席'.repeat(80), role: '角'.repeat(1024), agent: 'omp',
+  })) }
+  const stdout = JSON.stringify({ commandId: 'pending-edge-id', result: { contractVersion: 1, ok: true, value: {
+    state: 'history', meetingId: 'meeting', inputVersion: 1, configurationRevision: 1, topic: configuration.topic, configuration,
+    phase: 'awaiting_dispatch', dispatchedCount: 0, answeredCount: 0, budget: null, closedAt: 1, hostSummary: '总'.repeat(4000),
+    seatProgress: configuration.seats.map(seat => ({ seatId: seat.seatId, status: 'waiting' })),
+  } } }) + '\n'
+  assert.ok(Buffer.byteLength(stdout) > 64 * 1024)
+  const result = await f.run(`process.stdout.write(${JSON.stringify(stdout)}); process.stderr.write('complete history\\n')`, false,
+    ['history', '--meeting-id', 'meeting', '--command-id', 'pending-edge-id'])
+  assert.deepEqual(result, { code: 0, signal: null, stdout, stderr: 'complete history\n' })
+  assert.equal(await readFile(f.trace, 'utf8'), 'core\n')
+})
+
 test('independent skill-client preserves receipt_pending stdout and original exit 2', async t => {
   const f = await fixture(t)
   const result = await f.run(`process.stdout.write(${JSON.stringify(pending)}); process.stderr.write('pending notice\\n'); process.exitCode = 2`)
@@ -135,7 +153,7 @@ test('independent skill-client preserves an ordinary nonzero completion without 
 for (const [reason, body] of [
   ['timeout', `process.stdout.write(${JSON.stringify(pending)}); setInterval(() => {}, 1000)`],
   ['signal', `process.stdout.write(${JSON.stringify(pending)}, () => process.kill(process.pid, 'SIGTERM'))`],
-  ['output_limit', `process.stdout.write('x'.repeat(80 * 1024), () => {} )`],
+  ['output_limit', `process.stdout.write('x'.repeat(${maximumDeliveryBytes + 2}), () => {} )`],
 ]) {
   test(`independent skill-client reports ${reason} as unknown, not a completed receipt`, { timeout: 40_000 }, async t => {
     const f = await fixture(t)
@@ -149,7 +167,7 @@ for (const [reason, body] of [
     assert.equal(unknown.error.reason, reason)
     assert.equal(unknown.commandId, 'pending-edge-id')
     if (reason !== 'output_limit') assert.equal(unknown.partialStdout, pending)
-    else assert.ok(unknown.partialStdout.length > 0 && Buffer.byteLength(unknown.partialStdout) <= limit)
+    else assert.ok(unknown.partialStdout.length > 0 && Buffer.byteLength(unknown.partialStdout) <= maximumDeliveryBytes + 1)
     assert.equal(await readFile(f.trace, 'utf8'), 'core\n')
   })
 }

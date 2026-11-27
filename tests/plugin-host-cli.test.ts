@@ -153,6 +153,23 @@ test('B1 CLI exposes all HostActions through the application channel with exact 
   assert.equal(await readFile(join(f.project, 'user-file'), 'utf8'), 'must stay unchanged')
 })
 
+test('B1 CLI preserves a legal twelve-seat history receipt larger than 64 KiB', async t => {
+  const f = await fixture(t)
+  const configuration = { topic: '议'.repeat(512), constraints: '约'.repeat(4096), seats: Array.from({ length: 12 }, (_, index) => ({
+    seatId: `seat_${index}`, displayName: '席'.repeat(80), role: '角'.repeat(1024), agent: 'omp',
+  })) }
+  const receipt: ReceiptEnvelope = { commandId: 'large-history', result: success({ state: 'history', meetingId: 'meeting_cli', inputVersion: 1,
+    topic: configuration.topic, configurationRevision: 1, configuration, phase: 'awaiting_dispatch', dispatchedCount: 0, answeredCount: 0,
+    budget: null, seatProgress: configuration.seats.map(seat => ({ seatId: seat.seatId, status: 'waiting' })), closedAt: 1, hostSummary: '总'.repeat(4000) }) }
+  f.respond(() => receipt)
+  const result = await f.run(['history', '--meeting-id', 'meeting_cli', '--command-id', receipt.commandId])
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(Buffer.byteLength(result.stdout) > 64 * 1024)
+  assert.deepEqual(JSON.parse(result.stdout), receipt)
+  assert.deepEqual(f.errors, [])
+  assert.deepEqual(await listDeliveries(f.dirs.inbox), [])
+})
+
 for (const operation of ['create', 'recover-host']) {
   test(`B1 ${operation} bootstraps one original-terminal Run using an internal one-use grant`, async t => {
     const f = await fixture(t, false)

@@ -8,7 +8,17 @@ import { record, validRevision } from './configuration.ts'
 import type { LocalHostIdentity } from './host-identity.ts'
 
 export const commandLifetime = 30_000
-const maximumBytes = 64 * 1024
+// The production Agent catalog query is bounded at 1 MiB, but IDs have no length cap.
+// A summary/history can repeat one catalog ID in all 12 seats; a work grant has
+// at most three encoded copies (agent plus the JSON-within-spec seat).
+// Text uses <=6 JSON bytes per UTF-16 unit, doubled conservatively for nested spec
+// JSON: repeated topic, constraints, 12 names/roles, candidate, summary, scope and
+// followup question. Discussion materials already have a 42 KiB nested-JSON cap.
+// The final 64 KiB covers keys, fixed prompts, numeric values, paths and bounded
+// IDs (including 20 candidate sources, 12 conclusion sources and seat progress).
+export const maximumDeliveryBytes = 12 * 1024 * 1024
+  + 2 * 6 * (2 * 512 + 4096 + 12 * (80 + 1024) + 2 * 4000 + 1200 + 2000)
+  + 2 * 42 * 1024 + 64 * 1024
 export const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value)
 const hostToken = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_:-]{1,160}$/.test(value)
 const deliveryPattern = /^[A-Za-z0-9_-]{1,64}\.[0-9a-f]{64}\.json$/
@@ -181,7 +191,7 @@ export async function readDelivery(directory: string, name: string): Promise<unk
   const file = await open(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = await file.stat()
-    if (!info.isFile() || info.size > maximumBytes) throw new Error('协议文件类型或大小不合规。')
+    if (!info.isFile() || info.size > maximumDeliveryBytes) throw new Error('协议文件类型或大小不合规。')
     const bytes = Buffer.allocUnsafe(info.size + 1)
     let offset = 0
     while (offset < bytes.length) {
@@ -197,7 +207,7 @@ export async function readDelivery(directory: string, name: string): Promise<unk
 export async function publishDelivery(directory: string, name: string, data: HostCommand | ReceiptEnvelope) {
   if (!deliveryPattern.test(name)) throw new Error('无效的投递文件名。')
   const body = JSON.stringify(data)
-  if (Buffer.byteLength(body) > maximumBytes) throw new Error('协议文件超过 64 KiB。')
+  if (Buffer.byteLength(body) > maximumDeliveryBytes) throw new Error(`协议文件超过 ${maximumDeliveryBytes} UTF-8 字节。`)
   const temporary = join(directory, `.${randomUUID()}.tmp`)
   await writeFile(temporary, body, { flag: 'wx', mode: 0o600 })
   try {
