@@ -405,13 +405,16 @@ describe('formal Orca plugin closed-meeting history entry & read-only replay', (
     );
     controller.toggleDiagnostics();
 
-    // Source jump in history mode switches historical tab to discussion and highlights target
-    controller.locateStatement('stmt-h-d3');
+    // Source jump in history mode switches historical tab to discussion and opens target in reader
+    await controller.locateStatement('stmt-h-d3');
     assert.equal(controller.getState().historyMeetingTab, 'discussion');
     assert.equal(controller.getState().historyHighlightedStatementId, 'stmt-h-d3');
+    assert.equal(controller.getState().historyReaderStatementId, 'stmt-h-d3');
+    controller.closeStatementReader();
     const histTimelineHtml = renderPluginPanelView(controller.getState()).bodyHtml;
-    assert.equal(histTimelineHtml.includes('首轮独立提案（3）'), true);
     assert.equal(histTimelineHtml.includes('交叉讨论 · 第 1 轮（第 1 版）（3）'), true);
+    controller.selectRoundStep('proposals');
+    assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes('首轮独立提案（3）'), true);
 
     // Strictly read-only: NEVER writes historical config into current preparation config or calls save
     assert.equal(controller.getState().draft.topic, CURRENT_CONFIG.topic);
@@ -728,10 +731,11 @@ describe('formal Orca plugin closed-meeting history entry & read-only replay', (
     await readB;
     resolveFirst({ contractVersion, ok: true, value: pages[0] });
     await readA;
-    const html = renderPluginPanelView(controller.getState()).bodyHtml;
     for (const page of pages) {
       assert.equal(controller.getState().historyStatementTexts[page.statementId]?.loading, false);
-      assert.equal(html.includes(page.text), true);
+      assert.equal(controller.getState().historyStatementTexts[page.statementId]?.text, page.text);
+      await controller.openStatementReader(page.statementId);
+      assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes(page.text), true);
     }
   });
 
@@ -759,7 +763,7 @@ describe('formal Orca plugin closed-meeting history entry & read-only replay', (
     await freshRead;
     resolveOld({ contractVersion, ok: true, value: { ...page, text: '过期历史会话正文' } });
     await oldRead;
-    controller.setMeetingTab('discussion');
+    await controller.openStatementReader(page.statementId);
     const html = renderPluginPanelView(controller.getState()).bodyHtml;
     assert.equal(html.includes(page.text), true);
     assert.equal(html.includes('过期历史会话正文'), false);

@@ -156,7 +156,7 @@ describe('formal Orca plugin panel round-1 proposals & timeline', () => {
     assert.equal(view.bodyHtml.includes('未派发'), true);
     assert.equal(view.bodyHtml.includes('已回复'), false);
     assert.equal(view.bodyHtml.includes('已提交</span>'), false);
-    const statsMatch = /<div class="meeting-stats-left">([\s\S]*?)<\/div>/.exec(view.bodyHtml);
+    const statsMatch = /<div class="meeting-meta-line">([\s\S]*?)<\/div>/.exec(view.bodyHtml);
     assert.ok(statsMatch);
     assert.equal(statsMatch[1]!.includes('预算'), false); // budget=null must not fabricate budget stats
     assert.equal(view.bodyHtml.includes('严格遵循预算与并发上限'), true); // real constraints text preserved
@@ -587,10 +587,11 @@ describe('formal Orca plugin panel round-1 proposals & timeline', () => {
     await readB;
     resolveFirst({ contractVersion, ok: true, value: pages[0] });
     await readA;
-    const html = renderPluginPanelView(controller.getState()).bodyHtml;
     for (const page of pages) {
       assert.equal(controller.getState().statementTexts[page.statementId]?.loading, false);
-      assert.equal(html.includes(page.text), true);
+      assert.equal(controller.getState().statementTexts[page.statementId]?.text, page.text);
+      await controller.openStatementReader(page.statementId);
+      assert.equal(renderPluginPanelView(controller.getState()).bodyHtml.includes(page.text), true);
     }
   });
 

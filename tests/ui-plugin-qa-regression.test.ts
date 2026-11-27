@@ -282,10 +282,10 @@ describe('QA-01 UI regression: citation locate, read-only history & seat editing
     assert.equal(controller.getState().highlightedStatementId, null);
     assert.deepEqual(structuralFlags, [false]);
 
-    // 3. Out-of-page read error box MUST be focusable (tabindex="-1") for keyboard/scroll feedback
+    // 3. Out-of-page read error in reader MUST be focusable (tabindex="-1") for keyboard/scroll feedback
     await controller.locateStatement('stmt-missing-404');
     const errHtml = renderPluginPanelView(controller.getState()).bodyHtml;
-    assert.equal(errHtml.includes('located-statement-box is-error" tabindex="-1"'), true);
+    assert.equal(errHtml.includes('statement-reader" aria-label="读取发言失败" tabindex="-1"'), true);
     assert.equal(errHtml.includes('找不到分页外原文'), true);
   });
 
@@ -417,11 +417,11 @@ describe('QA-01 UI regression: citation locate, read-only history & seat editing
     assert.equal(histHtml.includes('条追问待答'), false);
     assert.equal(histHtml.includes('定向追问进行中'), false);
 
-    // Locate in-page reference from followup_answer highlights proposal stmt-fu05-p1 cleanly
+    // Locate in-page reference from followup_answer opens highlighted proposal stmt-fu05-p1 in reader cleanly
     await controller.locateStatement('stmt-fu05-p1');
     assert.equal(controller.getState().historyHighlightedStatementId, 'stmt-fu05-p1');
     assert.equal(
-      renderPluginPanelView(controller.getState()).bodyHtml.includes('proposal-card is-highlighted'),
+      renderPluginPanelView(controller.getState()).bodyHtml.includes('statement-reader is-highlighted'),
       true
     );
 

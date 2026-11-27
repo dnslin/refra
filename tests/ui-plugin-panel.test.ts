@@ -922,6 +922,9 @@ describe('formal Orca plugin panel (decluttered UX, dynamic agent catalog, roles
     const htmlWithoutSvgNs = indexHtml.replaceAll('http://www.w3.org/2000/svg', '');
     assert.equal(/https?:\/\//i.test(htmlWithoutSvgNs), false);
     assert.equal(/https?:\/\//i.test(pluginCss), false);
+    assert.match(pluginCss, /\.panel-body:has\(>\s*\.setup-form\)\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s);
+    assert.match(pluginCss, /\.panel-body\s*>\s*\.setup-form\s*\{[^}]*flex:\s*1\s+0\s+auto;/s);
+    assert.match(pluginCss, /\.setup-submit-row\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*margin:\s*auto\s+-16px\s+0;/s);
   });
 
   it('accepts a save acknowledgement after its subscribed change notification starts a refresh', async () => {

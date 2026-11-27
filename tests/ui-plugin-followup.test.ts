@@ -251,11 +251,14 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
     const controller = createPluginPanelController(env.bridge);
     await controller.load();
 
-    // Older inputVersion statement MUST NOT be askable; current inputVersion statements show 请成员回应
+    // Current round shows current inputVersion statement with 请成员回应; older inputVersion proposal on 首轮 step MUST NOT be askable
     const initialView = renderPluginPanelView(controller.getState());
-    assert.equal(initialView.bodyHtml.includes('较早版本发言（不可追问）'), true);
     assert.equal(initialView.bodyHtml.includes('data-action="ask-followup" data-statement-id="stmt-v2-a"'), true);
-    assert.equal(initialView.bodyHtml.includes('data-action="ask-followup" data-statement-id="stmt-old-v1"'), false);
+    controller.selectRoundStep('proposals');
+    const proposalsView = renderPluginPanelView(controller.getState());
+    assert.equal(proposalsView.bodyHtml.includes('较早版本发言（不可追问）'), true);
+    assert.equal(proposalsView.bodyHtml.includes('data-action="ask-followup" data-statement-id="stmt-old-v1"'), false);
+    controller.selectRoundStep('round:1');
 
     // Attempting to open composer on stale inputVersion statement is ignored
     await controller.openFollowupComposer('stmt-old-v1');
@@ -552,12 +555,13 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
     assert.equal(readCall, 2);
     assert.equal(controller.getState().locatedStatement, 'stmt-page0-origin');
     const locatedHtml = renderPluginPanelView(controller.getState()).bodyHtml;
-    assert.equal(locatedHtml.includes('已定位到分页外原文'), true);
+    assert.equal(locatedHtml.includes('statement-reader'), true);
     assert.equal(locatedHtml.includes('这是位于早期分页之外的完整原文内容 🚀'), true);
     assert.equal(locatedHtml.includes('过期原文不应覆盖最新定位'), false);
 
     controller.dismissLocatedStatement();
     assert.equal(controller.getState().locatedStatement, null);
+    assert.equal(controller.getState().readerStatementId, null);
   });
 
   it('reflects server capability refusals (permission_required, budget_exhausted, discussion_not_ready, busy target) and keeps closed history strictly read-only', async () => {

@@ -1,4 +1,5 @@
-// 正式 Refra 插件「会议主视图组装」纯模块：整合讨论时间线、候选修订与结论收口，保持 plugin-panel.ts 精简。
+// 正式 Refra 插件「会议主视图组装」纯模块：
+// 整合横向轮次步骤条、左→右扇入充能总线、双向粘性色块矩阵、Orca 分组摘要列表与推入式单篇阅读层。
 
 import type {
   AvailableAgent,
@@ -15,15 +16,19 @@ import type {
   StatementsWindow
 } from './shared/plugin-contract.ts';
 import type { ClientError } from './orca-bridge.ts';
+import { formatSeatRoleSummary } from './plugin-roles.ts';
 import {
   mapDiscussionStance,
   mapProposalSeatStatus,
-  renderMeetingSeatRow,
-  renderMeetingTabs,
+  renderCompactMemberPills,
   renderProposalStatementCard,
+  renderRoundStepper,
+  renderWaitingSeatDigestRow,
   type MeetingSeatViewItem,
   type MeetingViewTab,
-  type ProposalStatementViewItem
+  type ProposalStatementViewItem,
+  type RoundStepItem,
+  type RoundStepStatus
 } from './plugin-meeting-view.ts';
 import {
   renderCandidatesSection,
@@ -47,14 +52,32 @@ import {
   describeFollowupReason,
   isActivePendingFollowup,
   mapFollowupPhaseStatus,
-  renderCompactMemberPills,
   renderFollowupAnswerContext,
   renderFollowupQueueCard,
   type FollowupQueueCardView,
   type FollowupQuoteRefView
 } from './plugin-followup-view.ts';
+import {
+  mapProposalStatusToVisualState,
+  mapStanceToVisualState,
+  renderVisualStage,
+  type VisualBusSeatNode,
+  type VisualGraphMode,
+  type VisualMatrixCell,
+  type VisualMatrixColumn,
+  type VisualMatrixRow,
+  type VisualNodeStateKey,
+  type VisualSeatInfo
+} from './plugin-visual-graph.ts';
+import {
+  extractStatementDigest,
+  renderStatementReaderView,
+  type StatementReaderViewItem
+} from './plugin-statement-reader.ts';
 
 export type StatementSummaryItem = StatementsWindow['items'][number];
+
+export type StanceFilterKind = 'all' | 'diverged' | 'endorse';
 
 export interface LoadedStatementText {
   text: string;
@@ -99,6 +122,24 @@ export interface MeetingSectionRenderInput {
   readonly activeComposerSourceId?: string | null;
   readonly composerOpen?: boolean;
   readonly locatedStatement?: string | null;
+  // 新版图形与阅读交互态
+  readonly visualMode?: VisualGraphMode;
+  readonly chargeEpoch?: number;
+  readonly selectedRoundKey?: string | null;
+  readonly seatFilterId?: string | null;
+  readonly stanceFilter?: StanceFilterKind;
+  readonly candidateExpanded?: boolean;
+  readonly readerStatementId?: string | null;
+}
+
+interface DiscussionRoundBucket {
+  readonly key: string;
+  readonly roundId: string;
+  readonly roundNumber: number;
+  readonly shortLabel: string;
+  readonly fullLabel: string;
+  readonly candidateRevision: number;
+  readonly items: Extract<StatementSummaryItem, { kind: 'discussion' }>[];
 }
 
 const TARGET_SPECIFIC_FOLLOWUP_REASONS = new Set<PluginFailureCode>([
@@ -132,18 +173,25 @@ function mapStanceToCandidateKind(stance: DiscussionStance): 'endorse' | 'oppose
   return stance === 'object' ? 'oppose' : stance;
 }
 
-function renderBindingNotice(binding: BindingState | undefined): string {
-  if (!binding || binding === 'bound') return '';
-  if (binding === 'expired') {
-    return `<section class="orca-callout is-warn" role="alert">
-      <div class="callout-title">${renderIcon('alert')}<span>原主持会话已过期</span></div>
-      <p>会议记录已保留，但原终端主持关联已失效；请在原终端重新确认。</p>
-    </section>`;
-  }
-  return `<section class="orca-callout is-warn" role="alert">
-    <div class="callout-title">${renderIcon('alert')}<span>原主持状态待核验</span></div>
-    <p>暂时无法确认原终端主持状态，请在原终端核对，勿重复发起。</p>
-  </section>`;
+export function roundKeyForDiscussion(roundNumber: number): string {
+  return `round:${roundNumber}`;
+}
+
+export function resolveStatementRoundKey(
+  panel: MeetingSummary,
+  statements: readonly StatementSummaryItem[],
+  stmt: ProposalStatement
+): string {
+  const targetRoundId =
+    stmt.kind === 'discussion'
+      ? stmt.roundId
+      : stmt.kind === 'followup_answer' && stmt.candidate
+        ? stmt.candidate.roundId
+        : null;
+  if (!targetRoundId) return 'proposals';
+  const buckets = buildDiscussionBuckets(panel, statements);
+  const found = buckets.find((b) => b.roundId === targetRoundId);
+  return found ? found.key : 'proposals';
 }
 
 function isZeroDispatchClosed(
@@ -151,7 +199,7 @@ function isZeroDispatchClosed(
   isReadOnlyHistory: boolean
 ): boolean {
   return (
-    (isReadOnlyHistory || panel.closedAt !== null && panel.closedAt !== undefined) &&
+    (isReadOnlyHistory || (panel.closedAt !== null && panel.closedAt !== undefined)) &&
     panel.phase === 'awaiting_dispatch' &&
     panel.dispatchedCount === 0 &&
     panel.answeredCount === 0
@@ -201,66 +249,50 @@ function formatDisagreementStopNote(budget: MeetingSummary['budget']): string {
   }
 }
 
-function renderPhaseNotice(
+function renderBindingNotice(binding: BindingState | undefined): string {
+  if (!binding || binding === 'bound') return '';
+  if (binding === 'expired') {
+    return `<section class="orca-callout is-warn is-compact-banner" role="alert">
+      <div class="callout-title">${renderIcon('alert')}<span>原主持会话已过期</span></div>
+      <p>会议记录已保留，但原终端主持关联已失效；请在原终端重新确认。</p>
+    </section>`;
+  }
+  return `<section class="orca-callout is-warn is-compact-banner" role="alert">
+    <div class="callout-title">${renderIcon('alert')}<span>原主持状态待核验</span></div>
+    <p>暂时无法确认原终端主持状态，请在原终端核对，勿重复发起。</p>
+  </section>`;
+}
+
+function renderCompactPhaseNotice(
   panel: MeetingSummary & { readonly closedAt?: number | null },
   isReadOnlyHistory: boolean
 ): string {
   if (isReadOnlyHistory) {
-    if (panel.phase === 'consensus' && panel.conclusion?.outcome === 'consensus') {
-      return `<section class="waiting-strip is-complete" role="status">
-        <div class="waiting-strip-title">${renderIcon('check')}<span>已结束 · 已达成全员共识</span></div>
-        <p>全体在场成员已认可最终候选方案（第 ${panel.conclusion.candidateRevision} 版），可切换“结论与依据”查看完整总结。</p>
-      </section>`;
-    }
-    if (panel.phase === 'disagreement' || panel.conclusion?.outcome === 'disagreement') {
-      const rev = panel.conclusion?.candidateRevision ?? panel.discussion?.candidate.revision;
-      return `<section class="orca-callout is-warn" role="alert">
-        <div class="callout-title">${renderIcon('alert')}<span>已结束 · 存在分歧</span></div>
-        <p>${
-          rev ? `针对第 ${rev} 版候选方案未能达成全员一致认可并已关闭归档；` : '本场会议未达成全员共识并已关闭归档；'
-        }以下记录保持只读。</p>
-      </section>`;
-    }
     if (isZeroDispatchClosed(panel, true)) {
-      return `<section class="waiting-strip" role="status">
+      return `<section class="waiting-strip is-compact-banner" role="status">
         <div class="waiting-strip-title">${renderIcon('lock')}<span>已结束 · 未进行讨论</span></div>
         <p>该会议在零派发状态下关闭，未进行首轮提案或交叉讨论，未形成共识。</p>
       </section>`;
     }
     if (panel.phase === 'stopped') {
-      return `<section class="waiting-strip" role="status">
+      return `<section class="waiting-strip is-compact-banner" role="status">
         <div class="waiting-strip-title">${renderIcon('lock')}<span>已结束 · 已停止</span></div>
         <p>该会议已停止并归档，已有发言保持只读保留，未形成共识。</p>
       </section>`;
     }
-    if (panel.phase === 'proposals_complete') {
-      return `<section class="waiting-strip" role="status">
-        <div class="waiting-strip-title">${renderIcon('lock')}<span>已结束 · 仅完成首轮提案</span></div>
-        <p>该会议在首轮提案收齐后关闭，未进入交叉讨论，未形成共识。</p>
-      </section>`;
-    }
-    return `<section class="waiting-strip" role="status">
-      <div class="waiting-strip-title">${renderIcon('lock')}<span>已结束 · 未收口</span></div>
-      <p>该会议在未完成收口状态下关闭，已有记录保持只读保留，未形成共识。</p>
-    </section>`;
+    return '';
   }
 
   if (panel.phase === 'needs_attention') {
-    return `<section class="orca-callout is-warn" role="alert">
+    return `<section class="orca-callout is-warn is-compact-banner" role="alert">
       <div class="callout-title">${renderIcon('alert')}<span>部分席位需要处理</span></div>
       <p>存在派发失败或回报状态不明的席位，系统未自动重发；请在原主持终端核对。</p>
     </section>`;
   }
   if (panel.phase === 'proposals_complete') {
-    return `<section class="waiting-strip is-complete" role="status">
+    return `<section class="waiting-strip is-complete is-compact-banner" role="status">
       <div class="waiting-strip-title">${renderIcon('check')}<span>首轮提案已收齐，待交叉讨论</span></div>
       <p>${formatProposalsCompleteNoticeBody(panel.budget)}</p>
-    </section>`;
-  }
-  if (panel.phase === 'consensus' && panel.conclusion?.outcome === 'consensus') {
-    return `<section class="waiting-strip is-complete" role="status">
-      <div class="waiting-strip-title">${renderIcon('check')}<span>已达成全员共识</span></div>
-      <p>全体在场成员已认可当前候选方案（第 ${panel.conclusion.candidateRevision} 版），可切换“候选与结论”查看完整依据。</p>
     </section>`;
   }
   if (panel.phase === 'disagreement' || panel.conclusion?.outcome === 'disagreement') {
@@ -269,19 +301,21 @@ function renderPhaseNotice(
       panel.discussion?.roundNumber,
       panel.configuration.maxDiscussionRounds
     );
-    return `<section class="orca-callout is-warn" role="alert">
+    if (reachedLimit && panel.discussion && panel.configuration.maxDiscussionRounds) {
+      return `<section class="orca-callout is-warn is-compact-banner" role="alert">
+        <div class="callout-title">${renderIcon('alert')}<span>本轮存在分歧 · 已达轮数上限</span></div>
+        <p>${rev ? `针对第 ${rev} 版候选方案` : ''}已达本场冻结的交叉讨论轮数上限（${
+          panel.discussion.roundNumber
+        }/${panel.configuration.maxDiscussionRounds} 轮），不可继续追加轮次，请按当前分歧收口。</p>
+      </section>`;
+    }
+    return `<section class="orca-callout is-warn is-compact-banner" role="alert">
       <div class="callout-title">${renderIcon('alert')}<span>本轮存在分歧 · 未达成共识</span></div>
-      <p>${
-        rev ? `针对第 ${rev} 版候选方案存在反对、弃权或未确认票；` : ''
-      }${
-        reachedLimit && panel.discussion && panel.configuration.maxDiscussionRounds
-          ? `已达本场冻结的交叉讨论轮数上限（${panel.discussion.roundNumber}/${panel.configuration.maxDiscussionRounds} 轮），不可继续追加轮次，请按当前真实分歧收口。`
-          : '已停在当前轮，未获准继续前不会自动开启下一轮。'
-      }</p>
+      <p>${rev ? `针对第 ${rev} 版候选方案存在反对、弃权或未确认票；` : ''}已停在当前轮，未获准继续前不会自动开启下一轮。</p>
     </section>`;
   }
   if (panel.phase === 'stopped') {
-    return `<section class="waiting-strip" role="status">
+    return `<section class="waiting-strip is-compact-banner" role="status">
       <div class="waiting-strip-title">${renderIcon('lock')}<span>会议已停止</span></div>
       <p>原主持已停止派发新任务，已有正式发言保持只读保留。</p>
     </section>`;
@@ -403,6 +437,454 @@ function buildStatementViewItem(
   };
 }
 
+function buildDiscussionBuckets(
+  panel: MeetingSummary,
+  statements: readonly StatementSummaryItem[]
+): DiscussionRoundBucket[] {
+  const discussions = statements.filter(
+    (s): s is Extract<StatementSummaryItem, { kind: 'discussion' }> => s.kind === 'discussion'
+  );
+  const frozenMaxRounds = panel.configuration.maxDiscussionRounds;
+  const buckets: DiscussionRoundBucket[] = [];
+  const indexByRoundId = new Map<string, number>();
+
+  for (const stmt of discussions) {
+    let idx = indexByRoundId.get(stmt.roundId);
+    if (idx === undefined) {
+      idx = buckets.length;
+      indexByRoundId.set(stmt.roundId, idx);
+      const roundNo =
+        panel.discussion && panel.discussion.roundId === stmt.roundId
+          ? panel.discussion.roundNumber
+          : idx + 1;
+      buckets.push({
+        key: roundKeyForDiscussion(roundNo),
+        roundId: stmt.roundId,
+        roundNumber: roundNo,
+        shortLabel: `R${roundNo}`,
+        fullLabel: formatDiscussionRoundGroupTitle(roundNo, stmt.candidateRevision, frozenMaxRounds),
+        candidateRevision: stmt.candidateRevision,
+        items: []
+      });
+    }
+    buckets[idx]!.items.push(stmt);
+  }
+
+  // 若服务端已进入交叉讨论第 N 轮但本轮尚无发言入库，仍显式保留该轮步骤
+  if (panel.discussion && !indexByRoundId.has(panel.discussion.roundId)) {
+    const d = panel.discussion;
+    buckets.push({
+      key: roundKeyForDiscussion(d.roundNumber),
+      roundId: d.roundId,
+      roundNumber: d.roundNumber,
+      shortLabel: `R${d.roundNumber}`,
+      fullLabel: formatDiscussionRoundGroupTitle(
+        d.roundNumber,
+        d.candidate.revision,
+        frozenMaxRounds
+      ),
+      candidateRevision: d.candidate.revision,
+      items: []
+    });
+  }
+
+  return buckets;
+}
+
+export function resolveEffectiveRoundKey(
+  panel: MeetingSummary,
+  statements: readonly StatementSummaryItem[],
+  activeTab: MeetingViewTab,
+  selectedRoundKey: string | null | undefined
+): string {
+  if (activeTab === 'conclusion') {
+    return 'conclusion';
+  }
+  const buckets = buildDiscussionBuckets(panel, statements);
+  if (selectedRoundKey) {
+    if (selectedRoundKey === 'proposals') return 'proposals';
+    if (buckets.some((b) => b.key === selectedRoundKey)) return selectedRoundKey;
+  }
+  if (buckets.length > 0) {
+    return buckets[buckets.length - 1]!.key;
+  }
+  return 'proposals';
+}
+
+export function getReadableStatementIdsForRound(
+  panel: MeetingSummary,
+  statements: readonly StatementSummaryItem[],
+  roundKey: string
+): string[] {
+  if (roundKey === 'proposals') {
+    return statements.filter((s) => s.kind === 'proposal').map((s) => s.statementId);
+  }
+  if (roundKey.startsWith('round:')) {
+    const buckets = buildDiscussionBuckets(panel, statements);
+    const bucket = buckets.find((b) => b.key === roundKey);
+    return bucket ? bucket.items.map((s) => s.statementId) : [];
+  }
+  return statements.map((s) => s.statementId);
+}
+
+function buildRoundStepperItems(
+  panel: MeetingSummary,
+  buckets: readonly DiscussionRoundBucket[],
+  effectiveKey: string,
+  isReadOnlyHistory: boolean
+): RoundStepItem[] {
+  const steps: RoundStepItem[] = [];
+  const proposalsStatus: RoundStepStatus =
+    buckets.length > 0 || panel.phase === 'proposals_complete' || panel.phase === 'consensus'
+      ? 'done'
+      : panel.phase === 'proposals_running'
+        ? 'working'
+        : panel.phase === 'needs_attention'
+          ? 'warn'
+          : 'pending';
+
+  steps.push({
+    key: 'proposals',
+    shortLabel: '首轮',
+    fullLabel: '首轮独立提案',
+    status: proposalsStatus,
+    active: effectiveKey === 'proposals'
+  });
+
+  for (const bucket of buckets) {
+    const isLatest = panel.discussion?.roundId === bucket.roundId;
+    let status: RoundStepStatus = 'done';
+    if (isLatest) {
+      if (panel.phase === 'discussion_running') status = 'working';
+      else if (panel.phase === 'consensus' && panel.conclusion?.outcome === 'consensus') status = 'done';
+      else if (panel.phase === 'disagreement' || panel.phase === 'needs_attention') status = 'warn';
+      else status = 'pending';
+    } else if (bucket.items.some((s) => s.stance !== 'endorse')) {
+      status = 'warn';
+    }
+    steps.push({
+      key: bucket.key,
+      shortLabel: bucket.shortLabel,
+      fullLabel: bucket.fullLabel,
+      status,
+      active: effectiveKey === bucket.key
+    });
+  }
+
+  const conclusionLabel =
+    isReadOnlyHistory || panel.phase === 'consensus' || panel.phase === 'disagreement'
+      ? '结论'
+      : '候选与结论';
+  const conclusionStatus: RoundStepStatus =
+    panel.phase === 'consensus' && panel.conclusion?.outcome === 'consensus'
+      ? 'done'
+      : panel.phase === 'disagreement' || panel.phase === 'needs_attention'
+        ? 'warn'
+        : 'pending';
+
+  steps.push({
+    key: 'conclusion',
+    shortLabel: conclusionLabel,
+    fullLabel: conclusionLabel,
+    status: conclusionStatus,
+    active: effectiveKey === 'conclusion'
+  });
+
+  return steps;
+}
+
+function buildVisualStageSection(
+  input: MeetingSectionRenderInput,
+  buckets: readonly DiscussionRoundBucket[],
+  effectiveKey: string,
+  isReadOnlyHistory: boolean
+): string {
+  const { panel, statements, availableAgents, statementTexts } = input;
+  const seats = panel.configuration.seats;
+  if (seats.length === 0 || isZeroDispatchClosed(panel, isReadOnlyHistory)) {
+    return '';
+  }
+
+  const progressBySeatId = new Map(panel.seatProgress.map((p) => [p.seatId, p.status]));
+  const proposalsBySeatId = new Map(
+    statements
+      .filter((s) => s.kind === 'proposal')
+      .map((s) => [s.seatId, s])
+  );
+
+  const visualSeats: VisualSeatInfo[] = seats.map((seat) => {
+    const agentLabel = resolveAgentLabel(availableAgents, seat.agent);
+    const roleSummary = formatSeatRoleSummary(seat.role);
+    return {
+      seatId: seat.seatId,
+      agentId: seat.agent,
+      agentLabel,
+      displayName: seat.displayName || agentLabel,
+      roleLabel: roleSummary.badgeLabel
+    };
+  });
+
+  // 决定总线展示哪一轮（若当前在“结论”页，则聚焦最新一轮）
+  const busRoundKey =
+    effectiveKey === 'conclusion'
+      ? buckets.length > 0
+        ? buckets[buckets.length - 1]!.key
+        : 'proposals'
+      : effectiveKey;
+  const activeBucket = buckets.find((b) => b.key === busRoundKey);
+  const isCurrentActiveDiscussionRound = Boolean(
+    activeBucket && panel.discussion && panel.discussion.roundId === activeBucket.roundId
+  );
+  const isProposalsCurrentStage = !panel.discussion;
+
+  const busSeats: VisualBusSeatNode[] = visualSeats.map((seatInfo) => {
+    if (!activeBucket) {
+      const propStmt = proposalsBySeatId.get(seatInfo.seatId);
+      if (propStmt) {
+        return {
+          seat: seatInfo,
+          stateKey: 'submitted',
+          stateLabel: '已提交',
+          statementId: propStmt.statementId
+        };
+      }
+      if (isProposalsCurrentStage) {
+        const mapped = mapProposalStatusToVisualState(progressBySeatId.get(seatInfo.seatId));
+        if (mapped.key === 'submitted' && input.statementsNextCursor !== null) {
+          return { seat: seatInfo, stateKey: 'submitted', stateLabel: '已提交' };
+        }
+        return { seat: seatInfo, stateKey: mapped.key, stateLabel: mapped.label };
+      }
+      return {
+        seat: seatInfo,
+        stateKey: input.statementsNextCursor !== null ? 'pending' : 'empty',
+        stateLabel: input.statementsNextCursor !== null ? '待加载' : '无记录'
+      };
+    }
+
+    const voteStmt = activeBucket.items.find((s) => s.seatId === seatInfo.seatId);
+    if (voteStmt) {
+      const mapped = mapStanceToVisualState(voteStmt.stance);
+      return {
+        seat: seatInfo,
+        stateKey: mapped.key,
+        stateLabel: mapped.label,
+        statementId: voteStmt.statementId
+      };
+    }
+    if (isCurrentActiveDiscussionRound) {
+      const progress = progressBySeatId.get(seatInfo.seatId);
+      if (progress === 'answered') {
+        return {
+          seat: seatInfo,
+          stateKey: 'pending',
+          stateLabel: '待加载'
+        };
+      }
+      const mapped = mapProposalStatusToVisualState(progress);
+      return { seat: seatInfo, stateKey: mapped.key, stateLabel: mapped.label };
+    }
+    return {
+      seat: seatInfo,
+      stateKey: 'pending',
+      stateLabel: input.statementsNextCursor !== null ? '待加载' : '未表态'
+    };
+  });
+
+  // 严格按服务端权威状态计算核心摘要，绝不前端数票推断共识
+  let coreRatioText: string;
+  let coreSubLabel: string;
+  if (!activeBucket) {
+    const submittedCount = isProposalsCurrentStage
+      ? panel.answeredCount
+      : busSeats.filter((s) => s.stateKey === 'submitted').length;
+    coreRatioText = `${submittedCount}/${seats.length}`;
+    if (panel.phase === 'needs_attention' && isProposalsCurrentStage) {
+      coreSubLabel = '部分待处理';
+    } else if (panel.phase === 'proposals_running' && isProposalsCurrentStage) {
+      coreSubLabel = '盲提进行中';
+    } else if (panel.phase === 'awaiting_dispatch' && isProposalsCurrentStage) {
+      coreSubLabel = '等待派发';
+    } else if (submittedCount === seats.length) {
+      coreSubLabel = '首轮已收齐';
+    } else {
+      coreSubLabel = '首轮提案';
+    }
+  } else {
+    const endorseCount = busSeats.filter((s) => s.stateKey === 'endorse').length;
+    const objectCount = busSeats.filter((s) => s.stateKey === 'object').length;
+    coreRatioText = `${endorseCount}/${seats.length}`;
+    if (
+      isCurrentActiveDiscussionRound &&
+      panel.phase === 'consensus' &&
+      panel.conclusion?.outcome === 'consensus'
+    ) {
+      coreSubLabel = '全员共识';
+    } else if (isCurrentActiveDiscussionRound && panel.phase === 'discussion_running') {
+      coreSubLabel = '表态进行中';
+    } else if (isCurrentActiveDiscussionRound && panel.phase === 'needs_attention') {
+      coreSubLabel = '部分待处理';
+    } else if (objectCount > 0) {
+      coreSubLabel = `${objectCount} 票反对`;
+    } else if (endorseCount === seats.length && isCurrentActiveDiscussionRound) {
+      coreSubLabel = '待服务收口';
+    } else {
+      coreSubLabel = '存在分歧';
+    }
+  }
+
+  // 构建跨轮色块矩阵（首轮 + 所有交叉讨论轮）
+  const roundColumnsMeta: {
+    readonly key: string;
+    readonly shortLabel: string;
+    readonly bucket?: DiscussionRoundBucket;
+  }[] = [
+    { key: 'proposals', shortLabel: '首轮' },
+    ...buckets.map((b) => ({ key: b.key, shortLabel: b.shortLabel, bucket: b }))
+  ];
+
+  const colCounts = roundColumnsMeta.map(() => ({
+    endorse: 0,
+    object: 0,
+    abstain: 0,
+    submitted: 0,
+    waiting: 0,
+    attention: 0,
+    pending: 0,
+    empty: 0
+  }));
+
+  const matrixRows: VisualMatrixRow[] = visualSeats.map((seatInfo) => {
+    let prevDiscussionState: VisualNodeStateKey | null = null;
+    const cells: VisualMatrixCell[] = roundColumnsMeta.map((colMeta, colIdx) => {
+      if (!colMeta.bucket) {
+        const stmt = proposalsBySeatId.get(seatInfo.seatId);
+        let stateKey: VisualNodeStateKey;
+        let stateLabel: string;
+        let statementId: string | undefined;
+        let inspectText: string;
+        if (stmt) {
+          stateKey = 'submitted';
+          stateLabel = '已提交';
+          statementId = stmt.statementId;
+          const loaded = statementTexts[stmt.statementId];
+          const digest = extractStatementDigest(loaded?.text || stmt.preview);
+          inspectText = `${seatInfo.displayName} · 首轮已提交：${digest.headline}`;
+        } else if (isProposalsCurrentStage) {
+          const mapped = mapProposalStatusToVisualState(progressBySeatId.get(seatInfo.seatId));
+          stateKey = mapped.key;
+          stateLabel = mapped.label;
+          inspectText = `${seatInfo.displayName} · 首轮 ${mapped.label}`;
+        } else {
+          stateKey = 'pending';
+          stateLabel = input.statementsNextCursor !== null ? '待加载' : '无记录';
+          inspectText = `${seatInfo.displayName} · 首轮 ${stateLabel}`;
+        }
+        colCounts[colIdx]![stateKey] += 1;
+        return {
+          roundKey: colMeta.key,
+          roundLabel: colMeta.shortLabel,
+          stateKey,
+          stateLabel,
+          statementId,
+          inspectText
+        };
+      }
+
+      const voteStmt = colMeta.bucket.items.find((s) => s.seatId === seatInfo.seatId);
+      const isActiveBucket = Boolean(
+        panel.discussion && panel.discussion.roundId === colMeta.bucket.roundId
+      );
+      let stateKey: VisualNodeStateKey;
+      let stateLabel: string;
+      let statementId: string | undefined;
+      let inspectText: string;
+
+      if (voteStmt) {
+        const mapped = mapStanceToVisualState(voteStmt.stance);
+        stateKey = mapped.key;
+        stateLabel = mapped.label;
+        statementId = voteStmt.statementId;
+        const loaded = statementTexts[voteStmt.statementId];
+        const digest = extractStatementDigest(loaded?.text || voteStmt.preview);
+        inspectText = `${seatInfo.displayName} · ${colMeta.shortLabel} ${mapped.label}：${digest.headline}`;
+      } else if (isActiveBucket) {
+        const progress = progressBySeatId.get(seatInfo.seatId);
+        if (progress === 'answered') {
+          stateKey = 'pending';
+          stateLabel = '待加载';
+        } else {
+          const mapped = mapProposalStatusToVisualState(progress);
+          stateKey = mapped.key;
+          stateLabel = mapped.label;
+        }
+        inspectText = `${seatInfo.displayName} · ${colMeta.shortLabel} ${stateLabel}`;
+      } else {
+        stateKey = 'pending';
+        stateLabel = input.statementsNextCursor !== null ? '待加载' : '未表态';
+        inspectText = `${seatInfo.displayName} · ${colMeta.shortLabel} ${stateLabel}`;
+      }
+
+      const flipped =
+        prevDiscussionState !== null &&
+        prevDiscussionState !== stateKey &&
+        (stateKey === 'endorse' || stateKey === 'object');
+      if (stateKey === 'endorse' || stateKey === 'object' || stateKey === 'abstain') {
+        prevDiscussionState = stateKey;
+      }
+
+      colCounts[colIdx]![stateKey] += 1;
+      return {
+        roundKey: colMeta.key,
+        roundLabel: colMeta.shortLabel,
+        stateKey,
+        stateLabel,
+        statementId,
+        inspectText,
+        flipped
+      };
+    });
+
+    return { seat: seatInfo, cells };
+  });
+
+  const matrixColumns: VisualMatrixColumn[] = roundColumnsMeta.map((colMeta, colIdx) => ({
+    roundKey: colMeta.key,
+    shortLabel: colMeta.shortLabel,
+    isActive: colMeta.key === busRoundKey,
+    counts: colCounts[colIdx]!
+  }));
+
+  const defaultInspectHtml =
+    panel.phase === 'consensus' && panel.conclusion?.outcome === 'consensus'
+      ? `<strong>${seats.length}/${seats.length} 全员共识</strong> · 点击色块直达对应轮次全文`
+      : panel.phase === 'disagreement'
+        ? '<strong>存在分歧</strong> · 悬停色块预览观点，点击进入全文'
+        : panel.phase === 'proposals_running' || panel.phase === 'discussion_running'
+          ? '<strong>讨论进行中</strong> · 悬停色块预览已提交观点'
+          : '点击任意色块直接进入该轮全文阅读';
+
+  return renderVisualStage({
+    mode: input.visualMode ?? 'bus',
+    bus: {
+      roundKey: busRoundKey,
+      roundLabel: activeBucket ? activeBucket.shortLabel : '首轮',
+      coreRatioText,
+      coreSubLabel,
+      seats: busSeats,
+      selectedSeatId: input.seatFilterId ?? null,
+      chargeEpoch: input.chargeEpoch ?? 0
+    },
+    matrix: {
+      columns: matrixColumns,
+      rows: matrixRows,
+      selectedSeatId: input.seatFilterId ?? null,
+      defaultInspectHtml,
+      hasUnloadedStatements: input.statementsNextCursor !== null
+    }
+  });
+}
+
 function buildCandidateRevisions(
   input: MeetingSectionRenderInput,
   seatById: ReadonlyMap<string, PreparationSeat>
@@ -412,9 +894,7 @@ function buildCandidateRevisions(
     (s): s is Extract<StatementSummaryItem, { kind: 'discussion' }> => s.kind === 'discussion'
   );
   const proposalById = new Map(
-    statements
-      .filter((s) => s.kind === 'proposal')
-      .map((s) => [s.statementId, s])
+    statements.filter((s) => s.kind === 'proposal').map((s) => [s.statementId, s])
   );
 
   const candidates: CandidateRevisionView[] = [];
@@ -451,8 +931,11 @@ function buildCandidateRevisions(
           agentLabel,
           seatName,
           stance: 'missing',
-          stanceLabel: panel.seatProgress.some((progress) => progress.seatId === seat.seatId && progress.status === 'answered')
-            ? '表态尚未加载' : '未表态'
+          stanceLabel: panel.seatProgress.some(
+            (progress) => progress.seatId === seat.seatId && progress.status === 'answered'
+          )
+            ? '表态尚未加载'
+            : '未表态'
         };
       }
       const mapped = mapDiscussionStance(voteStmt.stance);
@@ -482,7 +965,6 @@ function buildCandidateRevisions(
     });
   }
 
-  // 若历史发言中存在更早版本的修订（已被新版本替代），按修订号倒序展示，帮助用户区分“同一方案的哪一版”
   const activeKey = panel.discussion
     ? `${panel.discussion.candidate.candidateId}#${panel.discussion.candidate.revision}`
     : null;
@@ -676,9 +1158,7 @@ function buildConclusionViewModel(
       unresolvedDisagreements: [],
       actionItems: [],
       hostSummary,
-      roundStopNote: isHistory
-        ? undefined
-        : formatProposalsCompleteStopNote(panel.budget)
+      roundStopNote: isHistory ? undefined : formatProposalsCompleteStopNote(panel.budget)
     };
   }
 
@@ -774,7 +1254,9 @@ function renderLocatedExternalStatementSection(
         <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="dismiss-located-statement">关闭</button>
       </div>
       <p class="located-statement-err">${escapeHtml(cached.error.message)}</p>
-      <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="load-statement-more" data-statement-id="${escapeHtml(statementId)}">重试</button>
+      <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="load-statement-more" data-statement-id="${escapeHtml(
+        statementId
+      )}">重试</button>
     </section>`;
   }
   if (!cached?.statement) {
@@ -793,7 +1275,7 @@ function renderLocatedExternalStatementSection(
       <span>已定位到分页外原文 · ${escapeHtml(item.authorName)}</span>
       <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="dismiss-located-statement">关闭</button>
     </div>
-    ${renderProposalStatementCard(item)}
+    <div class="digest-list">${renderProposalStatementCard(item)}</div>
   </section>`;
 }
 
@@ -803,7 +1285,9 @@ function renderFollowupsQueueSection(
   stmtById: ReadonlyMap<string, StatementSummaryItem>
 ): string {
   const followups = input.followups ?? [];
-  const queueItems = followups.filter((item) => item.phase !== 'answered' && item.phase !== 'cancelled');
+  const queueItems = followups.filter(
+    (item) => item.phase !== 'answered' && item.phase !== 'cancelled'
+  );
   const hasLoadError = input.followupsStatus === 'error' && followups.length === 0;
 
   if (hasLoadError && input.followupsError && input.followupsError.code !== 'transport_error') {
@@ -880,12 +1364,61 @@ function renderFollowupsQueueSection(
   </div>`;
 }
 
-function renderGroupedStatementsSection(
-  input: MeetingSectionRenderInput,
-  seatById: ReadonlyMap<string, PreparationSeat>
+function renderActiveCandidateFocusBar(
+  candidates: readonly CandidateRevisionView[],
+  roundNumber: number,
+  expanded: boolean
 ): string {
-  const { panel, statementsStatus, statements, statementsError, statementsNextCursor, statementsLoadingMore } =
-    input;
+  const current = candidates.find((c) => c.isCurrent);
+  if (!current) return '';
+  const sourcesHtml =
+    current.sources && current.sources.length > 0
+      ? `<div class="candidate-sources">
+          <span class="candidate-sources-label">基于：</span>
+          ${current.sources
+            .map(
+              (src) =>
+                `<button type="button" class="source-jump-link" data-action="locate-statement" data-statement-id="${escapeHtml(
+                  src.statementId
+                )}">${escapeHtml(src.label)}</button>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+  return `<section class="candidate-focus ${expanded ? 'is-expanded' : ''}" aria-label="本轮候选方案">
+    <div class="candidate-focus-head">
+      <div class="candidate-title-group">
+        <strong>第 ${roundNumber} 轮候选</strong>
+        <span class="candidate-rev-badge">第 ${current.revisionNumber} 版</span>
+      </div>
+      <div class="candidate-focus-actions">
+        <button type="button" class="text-link-btn" data-action="toggle-candidate-expanded" aria-expanded="${String(
+          expanded
+        )}">${expanded ? '收起' : '展开全文'}</button>
+        <button type="button" class="text-link-btn" data-action="select-round-step" data-round-key="conclusion">看结论</button>
+      </div>
+    </div>
+    <p class="candidate-focus-text">${escapeHtml(current.summary)}</p>
+    ${sourcesHtml}
+  </section>`;
+}
+
+function renderFocusedStatementsSection(
+  input: MeetingSectionRenderInput,
+  seatById: ReadonlyMap<string, PreparationSeat>,
+  buckets: readonly DiscussionRoundBucket[],
+  effectiveKey: string,
+  seatViewItems: readonly MeetingSeatViewItem[]
+): string {
+  const {
+    panel,
+    statementsStatus,
+    statements,
+    statementsError,
+    statementsNextCursor,
+    statementsLoadingMore
+  } = input;
   const stmtById = new Map<string, StatementSummaryItem>(
     statements.map((s) => [s.statementId, s])
   );
@@ -895,7 +1428,6 @@ function renderGroupedStatementsSection(
 
   if (statementsStatus === 'loading' && statements.length === 0) {
     return `<section class="proposals-section" aria-label="讨论记录">
-      <div class="section-divider">讨论记录</div>
       ${capabilityNoticeHtml}
       ${locatedHtml}
       ${queueHtml}
@@ -908,7 +1440,6 @@ function renderGroupedStatementsSection(
   if (statementsStatus === 'error' && statements.length === 0) {
     const loadErrorTitle = panel.discussion ? '无法读取讨论记录' : '无法读取提案记录';
     return `<section class="proposals-section" aria-label="讨论记录">
-      <div class="section-divider">讨论记录</div>
       ${capabilityNoticeHtml}
       ${locatedHtml}
       ${queueHtml}
@@ -924,7 +1455,18 @@ function renderGroupedStatementsSection(
     </section>`;
   }
 
-  if (statements.length === 0) {
+  const activeBucket = buckets.find((b) => b.key === effectiveKey);
+  const isProposalsView = !activeBucket;
+  const baseRoundItems: StatementSummaryItem[] = isProposalsView
+    ? statements.filter((s) => s.kind === 'proposal')
+    : activeBucket.items;
+  const followupAnswers = statements.filter(
+    (s): s is Extract<StatementSummaryItem, { kind: 'followup_answer' }> =>
+      s.kind === 'followup_answer'
+  );
+
+  // 空状态处理（无任何发言且不在进行中）
+  if (statements.length === 0 && baseRoundItems.length === 0) {
     const isHistory = Boolean(input.isReadOnlyHistory);
     let emptyTitle = '暂无发言记录';
     let emptyDesc = '当前未读取到正式发言。';
@@ -952,7 +1494,6 @@ function renderGroupedStatementsSection(
     }
 
     return `<section class="proposals-section" aria-label="讨论记录">
-      <div class="section-divider">讨论记录（0）</div>
       ${capabilityNoticeHtml}
       ${locatedHtml}
       ${queueHtml}
@@ -963,115 +1504,89 @@ function renderGroupedStatementsSection(
     </section>`;
   }
 
-  const proposals = statements.filter((s) => s.kind === 'proposal');
-  const discussions = statements.filter(
-    (s): s is Extract<StatementSummaryItem, { kind: 'discussion' }> => s.kind === 'discussion'
+  const stanceFilter = input.stanceFilter ?? 'all';
+  const seatFilterId = input.seatFilterId ?? null;
+
+  let filteredItems = baseRoundItems;
+  if (seatFilterId) {
+    filteredItems = filteredItems.filter((s) => s.seatId === seatFilterId);
+  } else if (!isProposalsView && stanceFilter !== 'all') {
+    filteredItems = filteredItems.filter((s) => {
+      if (s.kind !== 'discussion') return true;
+      return stanceFilter === 'diverged' ? s.stance !== 'endorse' : s.stance === 'endorse';
+    });
+  }
+
+  // 若当前处于正在进行的轮次且部分席位尚未提交，补充轻量“等待中”占位行
+  const isLiveProposals = isProposalsView && !panel.discussion && !input.isReadOnlyHistory;
+  const isLiveDiscussion = Boolean(
+    activeBucket &&
+      panel.discussion &&
+      panel.discussion.roundId === activeBucket.roundId &&
+      !input.isReadOnlyHistory
   );
-  const followupAnswers = statements.filter(
-    (s): s is Extract<StatementSummaryItem, { kind: 'followup_answer' }> =>
-      s.kind === 'followup_answer'
-  );
-
-  // 按出现顺序将交叉讨论按 roundId 分组，清楚区分“首轮提案”与“交叉讨论第 N 轮”
-  const roundGroups: {
-    roundId: string;
-    roundLabel: string;
-    candidateRevision: number;
-    items: Extract<StatementSummaryItem, { kind: 'discussion' }>[];
-  }[] = [];
-  const roundIndexById = new Map<string, number>();
-
-  const frozenMaxRounds = panel.configuration.maxDiscussionRounds;
-
-  for (const stmt of discussions) {
-    let idx = roundIndexById.get(stmt.roundId);
-    if (idx === undefined) {
-      idx = roundGroups.length;
-      roundIndexById.set(stmt.roundId, idx);
-      const roundNo =
-        panel.discussion && panel.discussion.roundId === stmt.roundId
-          ? panel.discussion.roundNumber
-          : idx + 1;
-      roundGroups.push({
-        roundId: stmt.roundId,
-        roundLabel: formatDiscussionRoundGroupTitle(
-          roundNo,
-          stmt.candidateRevision,
-          frozenMaxRounds
-        ),
-        candidateRevision: stmt.candidateRevision,
-        items: []
-      });
-    }
-    roundGroups[idx]!.items.push(stmt);
-  }
-
-  const groupsHtml: string[] = [];
-
-  if (proposals.length > 0) {
-    groupsHtml.push(`
-      <div class="timeline-round-group" data-round-group="proposals">
-        <div class="section-divider">首轮独立提案（${proposals.length}）</div>
-        <div class="proposal-list">${proposals
-          .map((stmt) =>
-            renderProposalStatementCard(buildStatementViewItem(stmt, seatById, stmtById, input))
+  const answeredSeatIds = new Set(baseRoundItems.map((s) => s.seatId));
+  const pendingRowsHtml =
+    (isLiveProposals || isLiveDiscussion) && stanceFilter === 'all'
+      ? seatViewItems
+          .filter(
+            (seat) =>
+              !answeredSeatIds.has(seat.seatId) &&
+              (!seatFilterId || seatFilterId === seat.seatId) &&
+              seat.statusKind !== 'submitted'
           )
-          .join('')}</div>
-      </div>
-    `);
-  }
+          .map(renderWaitingSeatDigestRow)
+          .join('')
+      : '';
 
-  for (let i = 0; i < roundGroups.length; i += 1) {
-    const group = roundGroups[i]!;
-    groupsHtml.push(`
-      <div class="timeline-round-group" data-round-group="discussion-${i + 1}">
-        <div class="section-divider">${escapeHtml(group.roundLabel)}（${group.items.length}）</div>
-        <div class="proposal-list">${group.items
-          .map((stmt) =>
-            renderProposalStatementCard(buildStatementViewItem(stmt, seatById, stmtById, input))
-          )
-          .join('')}</div>
-      </div>
-    `);
-  }
+  const sectionHeading = isProposalsView ? '首轮独立提案' : activeBucket.fullLabel;
+  const filterPillsHtml =
+    !isProposalsView && !seatFilterId && baseRoundItems.length > 0
+      ? `<div class="stance-filter-bar" role="group" aria-label="按立场筛选">
+          <button type="button" class="chip-filter" data-action="set-stance-filter" data-stance-filter="all" aria-pressed="${String(
+            stanceFilter === 'all'
+          )}">全部</button>
+          <button type="button" class="chip-filter" data-action="set-stance-filter" data-stance-filter="diverged" aria-pressed="${String(
+            stanceFilter === 'diverged'
+          )}">仅分歧</button>
+          <button type="button" class="chip-filter" data-action="set-stance-filter" data-stance-filter="endorse" aria-pressed="${String(
+            stanceFilter === 'endorse'
+          )}">仅认可</button>
+        </div>`
+      : '';
 
-  // 若已进入交叉讨论第 N 轮，但本轮尚未收到任何交叉发言（0 进度），显式标出本轮等待态而非沿用首轮 3/3
-  if (
-    panel.discussion &&
-    !roundIndexById.has(panel.discussion.roundId) &&
-    (panel.phase === 'discussion_running' ||
-      panel.phase === 'needs_attention' ||
-      panel.phase === 'stopped')
-  ) {
-    groupsHtml.push(`
-      <div class="timeline-round-group" data-round-group="discussion-active-${panel.discussion.roundNumber}">
-        <div class="section-divider">${escapeHtml(
-          formatDiscussionRoundGroupTitle(
-            panel.discussion.roundNumber,
-            panel.discussion.candidate.revision,
-            frozenMaxRounds
-          )
-        )}</div>
-        <div class="empty-timeline-card" role="status">
-          <div class="empty-timeline-title">${renderIcon('refra')}<span>本轮交叉讨论尚未收到成员表态（${panel.answeredCount}/${panel.configuration.seats.length}）</span></div>
-          <p>首轮提案已保留在上方；当前轮仅在成员正式回报入库后计入已提交。</p>
-        </div>
-      </div>
-    `);
-  }
+  const rowsHtml =
+    filteredItems
+      .map((stmt) => renderProposalStatementCard(buildStatementViewItem(stmt, seatById, stmtById, input)))
+      .join('') + pendingRowsHtml;
 
-  if (followupAnswers.length > 0) {
-    groupsHtml.push(`
-      <div class="timeline-round-group" data-round-group="followup-answers">
-        <div class="section-divider">定向追问回答（${followupAnswers.length}）</div>
-        <div class="proposal-list">${followupAnswers
-          .map((stmt) =>
-            renderProposalStatementCard(buildStatementViewItem(stmt, seatById, stmtById, input))
-          )
-          .join('')}</div>
-      </div>
-    `);
-  }
+  const waitingRoundNoticeHtml =
+    activeBucket && baseRoundItems.length === 0 && !seatFilterId && rowsHtml.length > 0
+      ? `<p class="waiting-round-hint" role="status">本轮交叉讨论尚未收到成员表态（${panel.answeredCount}/${panel.configuration.seats.length}）。</p>`
+      : '';
+
+  const listBodyHtml =
+    rowsHtml.length > 0
+      ? `${waitingRoundNoticeHtml}<div class="digest-list">${rowsHtml}</div>`
+      : `<div class="empty-timeline-card" role="status">
+          <p>${
+            activeBucket && baseRoundItems.length === 0
+              ? `本轮交叉讨论尚未收到成员表态（${panel.answeredCount}/${panel.configuration.seats.length}）。`
+              : '当前筛选条件下无发言记录。'
+          }</p>
+        </div>`;
+
+  const followupAnswersHtml =
+    followupAnswers.length > 0
+      ? `<div class="timeline-round-group" data-round-group="followup-answers">
+          <div class="section-divider">定向追问回答（${followupAnswers.length}）</div>
+          <div class="digest-list">${followupAnswers
+            .map((stmt) =>
+              renderProposalStatementCard(buildStatementViewItem(stmt, seatById, stmtById, input))
+            )
+            .join('')}</div>
+        </div>`
+      : '';
 
   const paginationErrorHtml =
     statementsError && statements.length > 0
@@ -1095,45 +1610,119 @@ function renderGroupedStatementsSection(
   return `<section class="proposals-section" aria-label="讨论记录">
     ${capabilityNoticeHtml}
     ${locatedHtml}
-    ${groupsHtml.join('')}
+    <div class="timeline-round-group" data-round-group="${escapeHtml(effectiveKey)}">
+      <div class="list-header">
+        <span>${escapeHtml(sectionHeading)}（${filteredItems.length}）</span>
+        ${filterPillsHtml}
+      </div>
+      ${listBodyHtml}
+    </div>
+    ${followupAnswersHtml}
     ${queueHtml}
     ${paginationErrorHtml}
     ${loadMoreHtml}
   </section>`;
 }
 
-function renderActiveCandidateCompactStrip(
-  candidates: readonly CandidateRevisionView[],
-  roundNumber: number
-): string {
-  const current = candidates.find((c) => c.isCurrent);
-  if (!current) return '';
-  const sourcesHtml =
-    current.sources && current.sources.length > 0
-      ? `<div class="candidate-sources">
-          <span class="candidate-sources-label">基于：</span>
-          ${current.sources
-            .map(
-              (src) =>
-                `<button type="button" class="source-jump-link" data-action="locate-statement" data-statement-id="${escapeHtml(
-                  src.statementId
-                )}">${escapeHtml(src.label)}</button>`
-            )
-            .join('')}
-        </div>`
-      : '';
+function buildStatementReaderHtml(
+  input: MeetingSectionRenderInput,
+  seatById: ReadonlyMap<string, PreparationSeat>,
+  buckets: readonly DiscussionRoundBucket[]
+): string | null {
+  const readerId = input.readerStatementId;
+  if (!readerId) return null;
 
-  return `<section class="active-candidate-strip" aria-label="本轮候选方案">
-    <div class="active-candidate-head">
-      <div class="candidate-title-group">
-        <strong>第 ${roundNumber} 轮候选</strong>
-        <span class="candidate-rev-badge">第 ${current.revisionNumber} 版</span>
-      </div>
-      <button type="button" class="source-jump-link" data-action="switch-meeting-tab" data-meeting-tab="conclusion">查看表态与结论</button>
-    </div>
-    <p class="active-candidate-text">${escapeHtml(current.summary)}</p>
-    ${sourcesHtml}
-  </section>`;
+  const stmtById = new Map<string, StatementSummaryItem>(
+    input.statements.map((s) => [s.statementId, s])
+  );
+  const listed = stmtById.get(readerId);
+  const cached = input.statementTexts[readerId];
+  const resolvedStmt: StatementSummaryItem | null = listed
+    ? listed
+    : cached?.statement
+      ? { ...cached.statement, preview: cached.text }
+      : null;
+
+  if (!resolvedStmt) {
+    if (cached?.loading) {
+      return `<section class="statement-reader" aria-label="正在读取发言" tabindex="-1">
+        <div class="reader-topbar">
+          <button type="button" class="reader-back-btn" data-action="close-reader">
+            ${renderIcon('chevron-left')}<span>返回列表</span>
+          </button>
+        </div>
+        <div class="reader-body"><p class="proposal-loading" role="status">正在读取完整发言…</p></div>
+      </section>`;
+    }
+    if (cached?.error) {
+      return `<section class="statement-reader" aria-label="读取发言失败" tabindex="-1">
+        <div class="reader-topbar">
+          <button type="button" class="reader-back-btn" data-action="close-reader">
+            ${renderIcon('chevron-left')}<span>返回列表</span>
+          </button>
+        </div>
+        <div class="reader-body">
+          <div class="proposal-inline-error" role="alert">
+            <span>${escapeHtml(cached.error.message)}</span>
+            <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="load-statement-more" data-statement-id="${escapeHtml(
+              readerId
+            )}">重试</button>
+          </div>
+        </div>
+      </section>`;
+    }
+    return null;
+  }
+
+  const item = buildStatementViewItem(resolvedStmt, seatById, stmtById, input);
+  const roundKey = resolveStatementRoundKey(input.panel, input.statements, resolvedStmt);
+  const matchingBucket = buckets.find((b) => b.key === roundKey);
+  const roundLabel =
+    resolvedStmt.kind === 'followup_answer'
+      ? '定向回答'
+      : matchingBucket
+        ? matchingBucket.fullLabel
+        : '首轮独立提案';
+
+  const siblingIds =
+    resolvedStmt.kind === 'followup_answer'
+      ? input.statements.filter((s) => s.kind === 'followup_answer').map((s) => s.statementId)
+      : getReadableStatementIdsForRound(input.panel, input.statements, roundKey);
+  const pagerIndex = Math.max(0, siblingIds.indexOf(readerId));
+  const pagerTotal = siblingIds.includes(readerId) ? siblingIds.length : 1;
+
+  const readerModel: StatementReaderViewItem = {
+    statementId: item.statementId,
+    seatId: item.seatId,
+    agentId: item.agentId,
+    agentLabel: item.agentLabel,
+    authorName: item.authorName,
+    role: item.role,
+    kind: item.kind,
+    stance: item.stance,
+    candidateRevision: item.candidateRevision,
+    roundLabel,
+    preview: item.preview,
+    loadedText: item.loadedText,
+    suggestion: item.suggestion,
+    nextOffset: item.nextOffset,
+    loadingFullText: item.loadingFullText,
+    textLoadError: item.textLoadError,
+    followupContextHtml: item.followupContextHtml,
+    canAskFollowup: Boolean(item.canAskFollowup),
+    targetedForFollowup: Boolean(item.targetedForFollowup),
+    highlighted: Boolean(item.highlighted),
+    followupDisabledNote: item.followupDisabledNote ?? null,
+    pagerIndex,
+    pagerTotal,
+    prevStatementId: pagerIndex > 0 ? siblingIds[pagerIndex - 1] ?? null : null,
+    nextStatementId:
+      pagerIndex >= 0 && pagerIndex < siblingIds.length - 1
+        ? siblingIds[pagerIndex + 1] ?? null
+        : null
+  };
+
+  return renderStatementReaderView(readerModel);
 }
 
 function formatCapabilityFooterNote(panel: MeetingSummary, isReadOnlyHistory: boolean): string {
@@ -1202,12 +1791,29 @@ export function renderMeetingMainSection(input: MeetingSectionRenderInput): stri
     };
   });
 
-  const seatRowsHtml =
-    seatViewItems.length === 0
-      ? `<div class="empty-seats-box"><p>暂无席位记录。</p></div>`
-      : input.composerOpen
-        ? renderCompactMemberPills(seatViewItems)
-        : `<div class="member-rows">${seatViewItems.map(renderMeetingSeatRow).join('')}</div>`;
+  const buckets = buildDiscussionBuckets(panel, input.statements);
+  const bindingNoticeHtml = isReadOnlyHistory ? '' : renderBindingNotice(panel.binding);
+
+  // 若在讨论视图中点开某条发言，直接切入推入式单篇沉浸阅读层
+  const readerHtml =
+    activeTab === 'discussion' ? buildStatementReaderHtml(input, seatById, buckets) : null;
+  if (readerHtml) {
+    return `${bindingNoticeHtml}${readerHtml}`;
+  }
+
+  const effectiveKey = resolveEffectiveRoundKey(
+    panel,
+    input.statements,
+    activeTab,
+    input.selectedRoundKey
+  );
+  const stepperItems = buildRoundStepperItems(panel, buckets, effectiveKey, isReadOnlyHistory);
+  const visualStageHtml = input.composerOpen
+    ? `<section class="member-compact-wrap" aria-label="成员状态">${renderCompactMemberPills(
+        seatViewItems
+      )}</section>`
+    : buildVisualStageSection(input, buckets, effectiveKey, isReadOnlyHistory);
+  const candidates = buildCandidateRevisions(input, seatById);
 
   const constraintsHtml = panel.configuration.constraints
     ? `<details class="constraints-details" data-fold-id="meeting-constraints">
@@ -1223,107 +1829,96 @@ export function renderMeetingMainSection(input: MeetingSectionRenderInput): stri
       panel.phase === 'disagreement' ||
       panel.phase === 'needs_attention' ||
       panel.phase === 'stopped');
-
   const frozenMaxRounds = panel.configuration.maxDiscussionRounds;
   const stageLabel =
     isDiscussionStage && panel.discussion
       ? formatDiscussionRoundLabel(panel.discussion.roundNumber, frozenMaxRounds)
       : '首轮提案';
 
-  const statsParts: string[] = [
-    `<span class="metric-chip">${escapeHtml(stageLabel)}</span>`,
-    `<span class="metric-chip">已提交 ${panel.answeredCount}/${seats.length}</span>`
-  ];
+  const metaParts: string[] = [stageLabel, `已提交 ${panel.answeredCount}/${seats.length}`];
   if (
     !isDiscussionStage &&
     typeof frozenMaxRounds === 'number' &&
     Number.isSafeInteger(frozenMaxRounds) &&
     frozenMaxRounds >= 1
   ) {
-    statsParts.push(`<span class="metric-chip">交叉上限 ${frozenMaxRounds} 轮</span>`);
+    metaParts.push(`上限 ${frozenMaxRounds} 轮`);
   }
   if (panel.dispatchedCount > 0 || panel.phase === 'awaiting_dispatch') {
-    statsParts.push(`<span class="metric-chip">已派发 ${panel.dispatchedCount}</span>`);
+    metaParts.push(`已派发 ${panel.dispatchedCount}`);
   }
   if (activeFollowups.length > 0) {
-    statsParts.push(`<span class="metric-chip">${activeFollowups.length} 条追问待答</span>`);
+    metaParts.push(`${activeFollowups.length} 条追问待答`);
   }
   if (isDiscussionStage && panel.discussion) {
     const roundBudgetLimit = getDiscussionRoundBudgetLimit(panel.discussion);
-    statsParts.push(
-      `<span class="metric-chip">本轮预算 ${panel.discussion.reservedCount}/${roundBudgetLimit}</span>`
-    );
+    metaParts.push(`本轮预算 ${panel.discussion.reservedCount}/${roundBudgetLimit}`);
     if (panel.budget) {
-      statsParts.push(
-        `<span class="metric-chip">累计预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}</span>`
-      );
+      metaParts.push(`累计预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}`);
     }
   } else if (panel.budget) {
-    statsParts.push(
-      `<span class="metric-chip">预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}</span>`
-    );
+    metaParts.push(`预算 ${panel.budget.reservedCount}/${panel.budget.callLimit}`);
   }
-
-  const candidates = buildCandidateRevisions(input, seatById);
-  const conclusionTabLabel =
-    isReadOnlyHistory || panel.phase === 'consensus' || panel.phase === 'disagreement'
-      ? '结论与依据'
-      : '候选与结论';
 
   const hasUnloadedEvidence = panel.conclusion?.statementIds.some(
     (id) => !input.statements.some((stmt) => stmt.statementId === id)
   );
   const evidenceReadNotice = hasUnloadedEvidence
     ? `<div class="proposal-inline-error" role="status">
-        <span>${escapeHtml(input.statementsError?.message ?? '部分表态依据尚未加载；这不表示成员缺票。')}</span>
-        <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="${input.statementsNextCursor !== null ? 'load-more-statements' : 'reload-statements'}" ${input.statementsLoadingMore || input.statementsStatus === 'loading' ? 'disabled' : ''}>
+        <span>${escapeHtml(
+          input.statementsError?.message ?? '部分表态依据尚未加载；这不表示成员缺票。'
+        )}</span>
+        <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="${
+          input.statementsNextCursor !== null ? 'load-more-statements' : 'reload-statements'
+        }" ${input.statementsLoadingMore || input.statementsStatus === 'loading' ? 'disabled' : ''}>
           ${input.statementsLoadingMore ? '加载中…' : '加载更多表态依据'}
         </button>
       </div>`
     : '';
+
+  const showCandidateFocus = Boolean(
+    effectiveKey !== 'conclusion' &&
+      effectiveKey !== 'proposals' &&
+      panel.discussion &&
+      roundKeyForDiscussion(panel.discussion.roundNumber) === effectiveKey
+  );
+
   const tabBodyHtml =
-    activeTab === 'conclusion'
+    effectiveKey === 'conclusion'
       ? `<div id="meeting-tabpanel" role="tabpanel" aria-labelledby="tab-conclusion">
           ${renderConclusionPanel(buildConclusionViewModel(input, seatById))}
           ${evidenceReadNotice}
           ${renderCandidatesSection(candidates)}
         </div>`
       : `<div id="meeting-tabpanel" role="tabpanel" aria-labelledby="tab-discussion">
-          <section class="members-strip" aria-label="会议席位">
-            <div class="members-strip-head">
-              <span class="members-strip-title">${escapeHtml(stageLabel)} · 参会席位（${seats.length}）</span>
-              <span class="members-strip-title">${
-                input.composerOpen
-                  ? '编辑追问时收拢'
-                  : `已提交 ${panel.answeredCount}/${seats.length}`
-              }</span>
-            </div>
-            ${seatRowsHtml}
-          </section>
           ${
-            panel.discussion
-              ? renderActiveCandidateCompactStrip(candidates, panel.discussion.roundNumber)
+            showCandidateFocus && panel.discussion
+              ? `<div class="candidate-focus-wrap">${renderActiveCandidateFocusBar(
+                  candidates,
+                  panel.discussion.roundNumber,
+                  Boolean(input.candidateExpanded)
+                )}</div>`
               : ''
           }
-          ${renderGroupedStatementsSection(input, seatById)}
+          ${renderFocusedStatementsSection(input, seatById, buckets, effectiveKey, seatViewItems)}
         </div>`;
 
-  const bindingNoticeHtml = isReadOnlyHistory ? '' : renderBindingNotice(panel.binding);
   const phaseNoticeHtml =
-    activeTab === 'conclusion' ? '' : renderPhaseNotice(panel, isReadOnlyHistory);
+    effectiveKey === 'conclusion' ? '' : renderCompactPhaseNotice(panel, isReadOnlyHistory);
 
   return `${bindingNoticeHtml}
-  ${phaseNoticeHtml}
-  <section class="meeting-head" aria-label="${isReadOnlyHistory ? '历史会议' : '当前会议'}">
-    <h2 class="meeting-topic">${escapeHtml(panel.topic)}</h2>
-    <div class="meeting-stats">
-      <div class="meeting-stats-left">${statsParts.join('')}</div>
-    </div>
+  <section class="meeting-head meeting-head-compact" aria-label="${
+    isReadOnlyHistory ? '历史会议' : '当前会议'
+  }">
+    <h2 class="meeting-topic" title="${escapeHtml(panel.topic)}">${escapeHtml(panel.topic)}</h2>
+    <div class="meeting-meta-line">${escapeHtml(metaParts.join(' · '))}</div>
     ${constraintsHtml}
+    ${renderRoundStepper(stepperItems)}
   </section>
-
-  ${renderMeetingTabs(activeTab, conclusionTabLabel)}
+  ${phaseNoticeHtml}
+  ${visualStageHtml}
   ${tabBodyHtml}
-
-  <p class="meeting-close-note">${escapeHtml(formatCapabilityFooterNote(panel, isReadOnlyHistory))}</p>`;
+  <p class="meeting-close-note">${escapeHtml(
+    formatCapabilityFooterNote(panel, isReadOnlyHistory)
+  )}</p>`;
 }

@@ -252,15 +252,18 @@ describe('formal Orca plugin cross-discussion, candidate revisions & evidence-ba
     assert.equal(discView.bodyHtml.includes('已提交 3/3'), false);
     assert.equal(discView.bodyHtml.includes('本轮预算 0/3'), true);
     assert.equal(discView.bodyHtml.includes('累计预算 3/6'), true);
-    // Round-1 statements preserved under 首轮独立提案, current round explicitly shows 0-progress waiting block
-    assert.equal(discView.bodyHtml.includes('首轮独立提案（3）'), true);
-    assert.equal(discView.bodyHtml.includes('首轮架构提案：采用单一协议真源与修订号投影。'), true);
+    // Current round explicitly shows 0-progress waiting block without mixing round-1 statements in the same list
     assert.equal(discView.bodyHtml.includes('本轮交叉讨论尚未收到成员表态（0/3）'), true);
-    // Active candidate strip with clickable Round-1 source links
+    // Active candidate focus bar with clickable Round-1 source links
     assert.equal(discView.bodyHtml.includes('第 1 轮候选'), true);
     assert.equal(discView.bodyHtml.includes('第 1 版'), true);
     assert.equal(discView.bodyHtml.includes('架构席位 · 首轮提案'), true);
     assert.equal(discView.bodyHtml.includes('data-action="locate-statement"'), true);
+    // Switching stepper back to 首轮 preserves all Round-1 proposals cleanly
+    controller.selectRoundStep('proposals');
+    const r1ProposalsView = renderPluginPanelView(controller.getState());
+    assert.equal(r1ProposalsView.bodyHtml.includes('首轮独立提案（3）'), true);
+    assert.equal(r1ProposalsView.bodyHtml.includes('首轮架构提案：采用单一协议真源与修订号投影。'), true);
     // No raw UUIDs in default view, no fake follow-up/stop/close buttons
     assert.equal(discView.bodyHtml.includes('cand-uuid-0001'), false);
     assert.equal(discView.bodyHtml.includes('rnd-uuid-0001'), false);
@@ -474,13 +477,13 @@ describe('formal Orca plugin cross-discussion, candidate revisions & evidence-ba
     assert.equal(diagHtml.includes('rnd-uuid-0002'), true);
     controller.toggleDiagnostics();
 
-    // Source jump switches back to discussion tab and highlights target statement
+    // Source jump switches back to discussion tab and opens highlighted statement in reader
     controller.locateStatement('stmt-d2-critic');
     assert.equal(controller.getState().meetingTab, 'discussion');
     assert.equal(controller.getState().highlightedStatementId, 'stmt-d2-critic');
     const jumpedHtml = renderPluginPanelView(controller.getState()).bodyHtml;
     assert.equal(jumpedHtml.includes('id="stmt-stmt-d2-critic"'), true);
-    assert.equal(jumpedHtml.includes('proposal-card is-highlighted'), true);
+    assert.equal(jumpedHtml.includes('statement-reader is-highlighted'), true);
 
     controller.clearHighlight();
     assert.equal(controller.getState().highlightedStatementId, null);
@@ -971,9 +974,9 @@ describe('formal Orca plugin cross-discussion, candidate revisions & evidence-ba
     const expectedEscaped =
       '候选 v1：多段编号与空行保留验证。\n\n1. 唯一入口与数据位置：保留 &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;引号&#39; 原文转义，不引入 Markdown 渲染。\n2. 长无空格路径不溢出：/Users/demo/.local/state/orca-refra/meetings/very-long-unbroken-segment-0123456789abcdef0123456789abcdef/receipt.json';
 
-    // Discussion tab active candidate strip preserves verbatim multiline text & HTML escaping
+    // Discussion tab active candidate focus bar preserves verbatim multiline text & HTML escaping
     const discHtml = renderPluginPanelView(controller.getState()).bodyHtml;
-    assert.equal(discHtml.includes(`<p class="active-candidate-text">${expectedEscaped}</p>`), true);
+    assert.equal(discHtml.includes(`<p class="candidate-focus-text">${expectedEscaped}</p>`), true);
     assert.equal(discHtml.includes('<script>'), false);
 
     // Conclusion tab uses dedicated .conclusion-candidate-summary & .candidate-summary with verbatim multiline text
@@ -991,7 +994,7 @@ describe('formal Orca plugin cross-discussion, candidate revisions & evidence-ba
     for (const selector of [
       '.conclusion-candidate-summary',
       '.candidate-summary',
-      '.active-candidate-text'
+      '.candidate-focus-text'
     ]) {
       const start = css.indexOf(`${selector} {`);
       assert.notEqual(start, -1, `Missing CSS rule for ${selector}`);

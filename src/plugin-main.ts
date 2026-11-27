@@ -18,6 +18,10 @@ import {
   syncPanelInlineControls,
   updatePanelEditingRegion
 } from './plugin-inline-controls.ts';
+import {
+  layoutBusWiresInContainer,
+  syncBusFocusInContainer
+} from './plugin-bus-wires.ts';
 import type { RolePresetSelection } from './plugin-roles.ts';
 
 function requireElement<T extends Element>(selector: string, ctor: { new (): T }): T {
@@ -119,6 +123,51 @@ function mountPluginPanel(): void {
 
   let bodyEditorScope: string | undefined;
   let composerEditorScope: string | undefined;
+  let hoveredBusSeatId: string | null = null;
+  let prevReaderOpen = false;
+  let lastAutoScrollKey = '';
+
+  function syncHorizontalViewportFocus(scrollKey: string): void {
+    const stepper = panelBody.querySelector('.round-stepper');
+    if (stepper instanceof HTMLElement && stepper.scrollWidth > stepper.clientWidth) {
+      const activeStep = stepper.querySelector('.step-btn[aria-current="step"]');
+      if (activeStep instanceof HTMLElement) {
+        stepper.scrollLeft = Math.max(
+          0,
+          activeStep.offsetLeft - (stepper.clientWidth - activeStep.offsetWidth) / 2
+        );
+      }
+    }
+    const matrixScroll = panelBody.querySelector('.matrix-scroll');
+    if (matrixScroll instanceof HTMLElement && matrixScroll.scrollWidth > matrixScroll.clientWidth) {
+      const activeCol =
+        matrixScroll.querySelector('.matrix-col-head.is-active') ??
+        matrixScroll.querySelector('.matrix-col-head:last-of-type');
+      if (activeCol instanceof HTMLElement) {
+        matrixScroll.scrollLeft = Math.max(
+          0,
+          activeCol.offsetLeft + activeCol.offsetWidth - matrixScroll.clientWidth + 8
+        );
+      }
+    }
+    lastAutoScrollKey = scrollKey;
+  }
+
+  function scheduleVisualPostLayout(scrollKey: string, runBusWires: boolean): void {
+    const run = (): void => {
+      if (runBusWires) {
+        layoutBusWiresInContainer(panelBody, hoveredBusSeatId);
+      }
+      if (scrollKey !== lastAutoScrollKey) {
+        syncHorizontalViewportFocus(scrollKey);
+      }
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }
 
   function renderFull(state: Readonly<PluginPanelState>): void {
     const prevScroll = panelBody.scrollTop;
@@ -153,7 +202,32 @@ function mountPluginPanel(): void {
     footerDot.className = view.footerDotClass;
     footerHost.textContent = view.footerHostText;
     footerMeta.textContent = view.footerMetaText;
-    panelBody.scrollTop = prevScroll;
+
+    const readerNowOpen = Boolean(
+      state.viewMode === 'history' ? state.historyReaderStatementId : state.readerStatementId
+    );
+    if (readerNowOpen && !prevReaderOpen) {
+      panelBody.scrollTop = 0;
+    } else {
+      panelBody.scrollTop = prevScroll;
+    }
+    prevReaderOpen = readerNowOpen;
+
+    if (!readerNowOpen) {
+      const activeVisualMode = state.visualMode;
+      const activeMeetingId =
+        state.viewMode === 'history'
+          ? state.selectedHistoryMeetingId ?? ''
+          : state.panel?.state === 'meeting'
+            ? state.panel.meetingId
+            : '';
+      const activeRoundKey =
+        state.viewMode === 'history'
+          ? state.historySelectedRoundKey ?? state.historyMeetingTab
+          : state.selectedRoundKey ?? state.meetingTab;
+      const scrollKey = `${state.viewMode}:${activeMeetingId}:${activeVisualMode}:${activeRoundKey}`;
+      scheduleVisualPostLayout(scrollKey, activeVisualMode === 'bus');
+    }
   }
 
   function patchInlineControls(state: Readonly<PluginPanelState>, editedFieldKey?: string): void {
@@ -174,6 +248,58 @@ function mountPluginPanel(): void {
   if (bridge) {
     disposables.push(controller.subscribeEvents());
   }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const busResizeObserver = new ResizeObserver(() => {
+      if (controller.getState().visualMode === 'bus') {
+        layoutBusWiresInContainer(panelBody, hoveredBusSeatId);
+      }
+    });
+    busResizeObserver.observe(panelBody);
+    disposables.push({
+      dispose() {
+        busResizeObserver.disconnect();
+      }
+    });
+  }
+
+  panelBody.addEventListener('pointerover', (event: PointerEvent) => {
+    if (!(event.target instanceof Element)) return;
+    const seatBtn = event.target.closest<HTMLElement>('[data-hover-seat]');
+    if (seatBtn) {
+      const seatId = seatBtn.dataset.hoverSeat ?? null;
+      if (hoveredBusSeatId !== seatId) {
+        hoveredBusSeatId = seatId;
+        syncBusFocusInContainer(panelBody, hoveredBusSeatId);
+      }
+    }
+    const tile = event.target.closest<HTMLElement>('[data-inspect]');
+    if (tile) {
+      const bar = panelBody.querySelector('#refra-matrix-inspect');
+      if (bar) {
+        bar.textContent = tile.dataset.inspect ?? '';
+      }
+    }
+  });
+
+  panelBody.addEventListener('pointerout', (event: PointerEvent) => {
+    if (!(event.target instanceof Element)) return;
+    const related = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    const seatBtn = event.target.closest<HTMLElement>('[data-hover-seat]');
+    if (seatBtn && (!related || !seatBtn.contains(related))) {
+      if (hoveredBusSeatId !== null) {
+        hoveredBusSeatId = null;
+        syncBusFocusInContainer(panelBody, null);
+      }
+    }
+    const tile = event.target.closest<HTMLElement>('[data-inspect]');
+    if (tile && (!related || !tile.contains(related))) {
+      const bar = panelBody.querySelector<HTMLElement>('#refra-matrix-inspect');
+      if (bar) {
+        bar.innerHTML = bar.dataset.default ?? '';
+      }
+    }
+  });
 
   const statementLocator = createStatementLocator({
     locateStatement: (statementId) => controller.locateStatement(statementId),
@@ -250,6 +376,68 @@ function mountPluginPanel(): void {
         if (nextTab === 'discussion' || nextTab === 'conclusion') {
           controller.setMeetingTab(nextTab);
           focusSelector(`#tab-${nextTab}`);
+        }
+        break;
+      }
+      case 'select-round-step': {
+        const roundKey = btn.dataset.roundKey;
+        if (roundKey) {
+          hoveredBusSeatId = null;
+          controller.selectRoundStep(roundKey);
+        }
+        break;
+      }
+      case 'set-visual-mode': {
+        const mode = btn.dataset.visualMode;
+        if (mode === 'bus' || mode === 'matrix') {
+          hoveredBusSeatId = null;
+          controller.setVisualMode(mode);
+        }
+        break;
+      }
+      case 'replay-charge':
+        controller.replayCharge();
+        break;
+      case 'toggle-seat-filter': {
+        const seatId = btn.dataset.seatId;
+        if (seatId) {
+          controller.toggleSeatFilter(seatId);
+        }
+        break;
+      }
+      case 'clear-seat-filter':
+        controller.clearSeatFilter();
+        break;
+      case 'set-stance-filter': {
+        const filter = btn.dataset.stanceFilter;
+        if (filter === 'all' || filter === 'diverged' || filter === 'endorse') {
+          controller.setStanceFilter(filter);
+        }
+        break;
+      }
+      case 'toggle-candidate-expanded':
+        controller.toggleCandidateExpanded();
+        break;
+      case 'open-reader': {
+        const statementId = btn.dataset.statementId;
+        const roundKey = btn.dataset.roundKey;
+        if (statementId) {
+          hoveredBusSeatId = null;
+          void controller.openStatementReader(statementId, roundKey).then(() => {
+            panelBody.scrollTop = 0;
+          });
+        }
+        break;
+      }
+      case 'close-reader':
+        controller.closeStatementReader();
+        break;
+      case 'step-reader': {
+        const delta = Number(btn.dataset.delta);
+        if (Number.isInteger(delta) && delta !== 0) {
+          void controller.stepStatementReader(delta).then(() => {
+            panelBody.scrollTop = 0;
+          });
         }
         break;
       }
@@ -532,6 +720,33 @@ function mountPluginPanel(): void {
         } else {
           focusSelector(`[data-action="ask-followup"][data-statement-id="${CSS.escape(refId)}"]`);
         }
+        return;
+      }
+      const st = controller.getState();
+      const activeReaderId =
+        st.viewMode === 'history' ? st.historyReaderStatementId : st.readerStatementId;
+      if (activeReaderId) {
+        event.preventDefault();
+        controller.closeStatementReader();
+        return;
+      }
+    }
+    if (
+      (event.key === 'ArrowLeft' || event.key === 'ArrowRight') &&
+      !(
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement ||
+        event.target instanceof HTMLSelectElement
+      )
+    ) {
+      const st = controller.getState();
+      const activeReaderId =
+        st.viewMode === 'history' ? st.historyReaderStatementId : st.readerStatementId;
+      if (activeReaderId) {
+        event.preventDefault();
+        void controller.stepStatementReader(event.key === 'ArrowLeft' ? -1 : 1).then(() => {
+          panelBody.scrollTop = 0;
+        });
         return;
       }
     }

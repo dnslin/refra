@@ -1,5 +1,5 @@
-// 正式 Refra 插件「讨论时间线与阶段映射」纯视图渲染模块。
-// 无 DOM 依赖、无 demo 示例数据，区分首轮独立提案与交叉讨论各轮，支持来源引用、态度标签与长文无损分页。
+// 正式 Refra 插件「阶段映射、横向轮次步骤条与精简摘要列表行」纯视图渲染模块。
+// 无 DOM 依赖、无 demo 示例数据，采用 Orca 原生统一分组列表替代高密度 420 字瀑布流。
 
 import type {
   DiscussionStance,
@@ -7,10 +7,22 @@ import type {
   ProposalSeatStatus
 } from './shared/plugin-contract.ts';
 import { formatSeatRoleSummary, resolveAgentIconId } from './plugin-roles.ts';
+import { extractStatementDigest } from './plugin-statement-reader.ts';
 
 export type SeatProposalDisplayKind = 'undispatched' | 'waiting' | 'submitted' | 'attention';
 
 export type MeetingViewTab = 'discussion' | 'conclusion';
+
+export type RoundStepStatus = 'done' | 'warn' | 'working' | 'pending';
+
+export interface RoundStepItem {
+  readonly key: string;
+  readonly shortLabel: string;
+  readonly fullLabel: string;
+  readonly status: RoundStepStatus;
+  readonly active: boolean;
+  readonly disabled?: boolean;
+}
 
 export interface MeetingSeatViewItem {
   readonly seatId: string;
@@ -51,7 +63,7 @@ export interface ProposalStatementViewItem {
   readonly textLoadError: string | null;
 }
 
-export const DEFAULT_COLLAPSED_PREVIEW_UNITS = 420;
+export const DEFAULT_COLLAPSED_PREVIEW_UNITS = 160;
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   '&': '&amp;',
@@ -69,9 +81,11 @@ function renderIcon(name: string, cls = ''): string {
   return `<svg class="icon ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 }
 
-function renderAgentBadge(agentId: string, label: string): string {
+function renderAgentBadge(agentId: string, label: string, compact = true): string {
   const symbolId = resolveAgentIconId(agentId);
-  return `<span class="agent-badge" aria-hidden="true" title="${escapeHtml(label)}"><svg class="agent-icon"><use href="#${symbolId}"/></svg></span>`;
+  return `<span class="agent-badge${compact ? ' is-sm' : ''}" aria-hidden="true" title="${escapeHtml(
+    label
+  )}"><svg class="agent-icon"><use href="#${symbolId}"/></svg></span>`;
 }
 
 /**
@@ -220,54 +234,93 @@ export function getSeatStatusDotClass(kind: SeatProposalDisplayKind): string {
   }
 }
 
-export function renderMeetingSeatRow(seat: MeetingSeatViewItem): string {
-  const roleSummary = formatSeatRoleSummary(seat.role);
-  const dotClass = getSeatStatusDotClass(seat.statusKind);
-  return `<div class="member-row" data-meeting-seat-id="${escapeHtml(seat.seatId)}">
-    <div class="member-id">
-      ${renderAgentBadge(seat.agentId, seat.agentLabel)}
-      <span class="member-name">${escapeHtml(seat.displayName || seat.agentLabel)}</span>
-      <span class="seat-role-badge ${
-        roleSummary.presetId === 'custom' ? 'is-custom' : ''
-      }">${escapeHtml(roleSummary.badgeLabel)}</span>
-    </div>
-    <span class="member-state is-${seat.statusKind}">
-      <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-      <span>${escapeHtml(seat.statusText)}</span>
-    </span>
-  </div>`;
+export function renderRoundStepper(steps: readonly RoundStepItem[]): string {
+  if (steps.length === 0) return '';
+  return `<nav class="round-stepper" aria-label="会议轮次进度">${steps
+    .map((step, idx) => {
+      const sep = idx > 0 ? '<span class="step-line" aria-hidden="true"></span>' : '';
+      const dotCls =
+        step.status === 'done'
+          ? 'is-done'
+          : step.status === 'warn'
+            ? 'is-warn'
+            : step.status === 'working'
+              ? 'is-working'
+              : '';
+      const idAttr =
+        step.key === 'conclusion'
+          ? ' id="tab-conclusion"'
+          : idx === 0
+            ? ' id="tab-discussion"'
+            : '';
+      return `${sep}<button type="button" class="step-btn"${idAttr} data-action="select-round-step" data-round-key="${escapeHtml(
+        step.key
+      )}" ${step.active ? 'aria-current="step"' : ''} ${
+        step.disabled ? 'disabled' : ''
+      } title="${escapeHtml(step.fullLabel)}">
+        <span class="step-dot ${dotCls}" aria-hidden="true"></span>
+        <span>${escapeHtml(step.shortLabel)}</span>
+      </button>`;
+    })
+    .join('')}</nav>`;
 }
 
-export function renderMeetingTabs(
-  activeTab: MeetingViewTab,
-  conclusionTabLabel: string
-): string {
-  return `<div class="panel-tabs" role="tablist" aria-label="会议视图">
-    <button type="button" role="tab" class="panel-tab" id="tab-discussion" aria-selected="${String(
-      activeTab === 'discussion'
-    )}" data-action="switch-meeting-tab" data-meeting-tab="discussion">讨论记录</button>
-    <button type="button" role="tab" class="panel-tab" id="tab-conclusion" aria-selected="${String(
-      activeTab === 'conclusion'
-    )}" data-action="switch-meeting-tab" data-meeting-tab="conclusion">${escapeHtml(
-      conclusionTabLabel
-    )}</button>
-  </div>`;
+export function renderCompactMemberPills(seats: readonly MeetingSeatViewItem[]): string {
+  return `<div class="member-compact-pills" role="list" aria-label="会议成员状态">${seats
+    .map(
+      (seat) => `<span class="member-compact-pill" role="listitem" title="${escapeHtml(
+        `${seat.displayName} · ${seat.statusText}`
+      )}">
+        <span class="status-dot ${getSeatStatusDotClass(seat.statusKind)}" aria-hidden="true"></span>
+        <span>${escapeHtml(seat.displayName)}</span>
+      </span>`
+    )
+    .join('')}</div>`;
+}
+
+export function renderWaitingSeatDigestRow(seat: MeetingSeatViewItem): string {
+  const roleSummary = formatSeatRoleSummary(seat.role);
+  const pillCls =
+    seat.statusKind === 'attention'
+      ? 'is-warn'
+      : seat.statusKind === 'waiting'
+        ? 'is-working'
+        : 'is-muted';
+  const subText =
+    seat.statusKind === 'attention'
+      ? '派发失败或回报状态不明，请在原主持终端核对。'
+      : seat.statusKind === 'waiting'
+        ? '正在准备正式发言，入库后将自动显示摘要。'
+        : '尚未派发任务。';
+  const skeletonHtml =
+    seat.statusKind === 'waiting'
+      ? '<div class="skeleton-line"></div><div class="skeleton-line is-short"></div>'
+      : '';
+
+  return `<article class="digest-row is-waiting" data-meeting-seat-id="${escapeHtml(seat.seatId)}">
+    <div class="digest-head">
+      <div class="digest-author">
+        ${renderAgentBadge(seat.agentId, seat.agentLabel, true)}
+        <div class="digest-author-info">
+          <span class="digest-name">${escapeHtml(seat.displayName || seat.agentLabel)}</span>
+          <span class="digest-role">${escapeHtml(roleSummary.badgeLabel)}</span>
+        </div>
+      </div>
+      <span class="stance-pill ${pillCls}">${escapeHtml(seat.statusText)}</span>
+    </div>
+    ${skeletonHtml}
+    <p class="digest-excerpt">${escapeHtml(subText)}</p>
+  </article>`;
 }
 
 /**
- * 渲染单条真实发言卡片（支持首轮独立提案与交叉讨论表态发言，延续 UI-v2 层级，无假“请成员回应”按钮）。
+ * 渲染 Orca 原生统一分组列表中的单条发言摘要行（2–3 行精炼提要，无左侧彩条）。
+ * 点击主体进入单篇沉浸阅读层，底栏保留「阅读全文」与「请成员回应」快捷入口。
  */
-export function renderProposalStatementCard(
-  item: ProposalStatementViewItem,
-  previewLimit = DEFAULT_COLLAPSED_PREVIEW_UNITS
-): string {
+export function renderProposalStatementCard(item: ProposalStatementViewItem): string {
   const roleSummary = formatSeatRoleSummary(item.role);
-  const displaySource = item.expanded && item.loadedText !== null ? item.loadedText : item.preview;
-  const sliced = item.expanded
-    ? { preview: displaySource, truncated: false }
-    : sliceUtf16Safe(displaySource, previewLimit);
-  const visibleText = sliced.truncated ? `${sliced.preview}…` : sliced.preview;
-  const hasMorePages = item.expanded && item.loadedText !== null && item.nextOffset !== null;
+  const sourceText = item.loadedText !== null ? item.loadedText : item.preview;
+  const digest = extractStatementDigest(sourceText);
 
   let kindMetaHtml: string;
   if (item.kind === 'discussion' && item.stance) {
@@ -277,8 +330,8 @@ export function renderProposalStatementCard(
         ? `<span class="proposal-rev-tag">第 ${item.candidateRevision} 版</span>`
         : '';
     kindMetaHtml = `<div class="proposal-meta-group">
-      <span class="stance-pill ${stanceInfo.badgeClass}">${escapeHtml(stanceInfo.label)}</span>
       ${revHtml}
+      <span class="stance-pill ${stanceInfo.badgeClass}">${escapeHtml(stanceInfo.label)}</span>
     </div>`;
   } else if (item.kind === 'followup_answer') {
     const revHtml =
@@ -286,19 +339,18 @@ export function renderProposalStatementCard(
         ? `<span class="proposal-rev-tag">第 ${item.candidateRevision} 版</span>`
         : '';
     kindMetaHtml = `<div class="proposal-meta-group">
-      <span class="stance-pill is-info">定向回答</span>
       ${revHtml}
+      <span class="stance-pill is-info">定向回答</span>
     </div>`;
   } else {
-    kindMetaHtml = '<span class="proposal-kind-tag">首轮提案</span>';
+    kindMetaHtml = '<span class="stance-pill">首轮提案</span>';
   }
 
-  const suggestionHtml =
-    item.expanded && item.suggestion
-      ? `<div class="proposal-suggestion"><strong>修改建议：</strong><span>${escapeHtml(
-          item.suggestion
-        )}</span></div>`
-      : '';
+  const suggestionHtml = item.suggestion
+    ? `<div class="digest-suggestion-strip"><strong>建议</strong><span>${escapeHtml(
+        item.suggestion
+      )}</span></div>`
+    : '';
 
   const askBtnHtml = item.canAskFollowup
     ? `<button type="button" class="proposal-ask-btn ${
@@ -311,64 +363,39 @@ export function renderProposalStatementCard(
       ? `<span class="proposal-disabled-note">${escapeHtml(item.followupDisabledNote)}</span>`
       : '';
 
-  return `<article class="proposal-card ${item.highlighted ? 'is-highlighted' : ''} ${
+  return `<article class="digest-row ${item.highlighted ? 'is-highlighted' : ''} ${
     item.targetedForFollowup ? 'is-targeted' : ''
-  }" id="stmt-${escapeHtml(
+  }" id="stmt-${escapeHtml(item.statementId)}" data-statement-id="${escapeHtml(
     item.statementId
-  )}" data-statement-id="${escapeHtml(item.statementId)}" data-seat-id="${escapeHtml(
-    item.seatId
-  )}" data-statement-kind="${item.kind}" tabindex="-1">
-    <header class="proposal-head">
-      <div class="proposal-author-group">
-        ${renderAgentBadge(item.agentId, item.agentLabel)}
-        <div class="proposal-author-text">
-          <span class="proposal-author">${escapeHtml(item.authorName || item.agentLabel)}</span>
-          <span class="proposal-author-role ${
-            roleSummary.presetId === 'custom' ? 'is-custom' : ''
-          }">${escapeHtml(roleSummary.badgeLabel)}</span>
+  )}" data-seat-id="${escapeHtml(item.seatId)}" data-statement-kind="${item.kind}" tabindex="-1">
+    <button type="button" class="digest-row-trigger" data-action="open-reader" data-statement-id="${escapeHtml(
+      item.statementId
+    )}">
+      <div class="digest-head">
+        <div class="digest-author">
+          ${renderAgentBadge(item.agentId, item.agentLabel, true)}
+          <div class="digest-author-info">
+            <span class="digest-name">${escapeHtml(item.authorName || item.agentLabel)}</span>
+            <span class="digest-role ${
+              roleSummary.presetId === 'custom' ? 'is-custom' : ''
+            }">${escapeHtml(roleSummary.badgeLabel)}</span>
+          </div>
         </div>
+        ${kindMetaHtml}
       </div>
-      ${kindMetaHtml}
-    </header>
-    ${item.followupContextHtml ?? ''}
-    <div class="proposal-body">
-      <div class="proposal-text">${escapeHtml(visibleText)}</div>
+      <p class="digest-headline">${escapeHtml(digest.headline)}</p>
+      ${digest.excerpt ? `<p class="digest-excerpt">${escapeHtml(digest.excerpt)}</p>` : ''}
       ${suggestionHtml}
-      ${
-        item.loadingFullText && item.loadedText === null
-          ? `<p class="proposal-loading">正在读取完整发言…</p>`
-          : ''
-      }
-      ${
-        item.textLoadError
-          ? `<div class="proposal-inline-error" role="alert">
-              <span>${escapeHtml(item.textLoadError)}</span>
-              <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="load-statement-more" data-statement-id="${escapeHtml(
-                item.statementId
-              )}">重试</button>
-            </div>`
-          : ''
-      }
-      <div class="proposal-actions">
-        <button type="button" class="proposal-expand-btn" data-action="toggle-statement" data-statement-id="${escapeHtml(
-          item.statementId
-        )}" aria-expanded="${String(item.expanded)}" ${
-          item.loadingFullText && !item.expanded ? 'disabled' : ''
-        }>
-          ${renderIcon('chevron', item.expanded ? 'is-rotated' : '')}
-          <span>${item.expanded ? '收起' : '查看全文'}</span>
-        </button>
-        ${
-          hasMorePages
-            ? `<button type="button" class="orca-btn orca-btn-outline is-compact" data-action="load-statement-more" data-statement-id="${escapeHtml(
-                item.statementId
-              )}" ${item.loadingFullText ? 'disabled' : ''}>
-                ${renderIcon('refresh')}<span>${item.loadingFullText ? '加载中…' : '加载后续正文'}</span>
-              </button>`
-            : ''
-        }
-        ${askBtnHtml}
-      </div>
+    </button>
+    ${item.followupContextHtml ?? ''}
+    <div class="digest-foot">
+      <button type="button" class="digest-read-btn" data-action="open-reader" data-statement-id="${escapeHtml(
+        item.statementId
+      )}">
+        <span>阅读全文</span>
+        ${renderIcon('chevron', 'digest-read-arrow')}
+      </button>
+      ${askBtnHtml}
     </div>
   </article>`;
 }

@@ -46,11 +46,15 @@ import {
   type MeetingViewTab
 } from './plugin-meeting-view.ts';
 import {
+  getReadableStatementIdsForRound,
   renderMeetingMainSection,
+  resolveStatementRoundKey,
   type LoadedFollowupDetail,
   type LoadedStatementText,
+  type StanceFilterKind,
   type StatementSummaryItem
 } from './plugin-meeting-section.ts';
+import type { VisualGraphMode } from './plugin-visual-graph.ts';
 import {
   createFollowupDraft,
   describeFollowupReason,
@@ -176,8 +180,20 @@ export interface PluginPanelState {
   historyLocatedStatement: string | null;
   historyMeetingTab: MeetingViewTab;
   historyHighlightedStatementId: string | null;
+  historySelectedRoundKey: string | null;
+  historySeatFilterId: string | null;
+  historyStanceFilter: StanceFilterKind;
+  historyCandidateExpanded: boolean;
+  historyReaderStatementId: string | null;
   // 纯 UI 交互态（不影响权威数据）
+  visualMode: VisualGraphMode;
+  chargeEpoch: number;
   meetingTab: MeetingViewTab;
+  selectedRoundKey: string | null;
+  seatFilterId: string | null;
+  stanceFilter: StanceFilterKind;
+  candidateExpanded: boolean;
+  readerStatementId: string | null;
   highlightedStatementId: string | null;
   agentPickerOpen: boolean;
   expandedSeatId: string | null;
@@ -219,6 +235,16 @@ export interface PluginPanelController {
   selectHistoryMeeting(meetingId: string): Promise<void>;
   reloadSelectedHistory(): Promise<void>;
   setMeetingTab(tab: MeetingViewTab): void;
+  setVisualMode(mode: VisualGraphMode): void;
+  replayCharge(): void;
+  selectRoundStep(roundKey: string): void;
+  toggleSeatFilter(seatId: string): void;
+  clearSeatFilter(): void;
+  setStanceFilter(filter: StanceFilterKind): void;
+  toggleCandidateExpanded(): void;
+  openStatementReader(statementId: string, roundKey?: string): Promise<void>;
+  closeStatementReader(): void;
+  stepStatementReader(delta: number): Promise<void>;
   locateStatement(statementId: string): Promise<void>;
   dismissLocatedStatement(): void;
   clearHighlight(): void;
@@ -396,7 +422,19 @@ export function createInitialPluginPanelState(hasHost: boolean): PluginPanelStat
     historyLocatedStatement: null,
     historyMeetingTab: 'conclusion',
     historyHighlightedStatementId: null,
+    historySelectedRoundKey: null,
+    historySeatFilterId: null,
+    historyStanceFilter: 'all',
+    historyCandidateExpanded: false,
+    historyReaderStatementId: null,
+    visualMode: 'bus',
+    chargeEpoch: 0,
     meetingTab: 'discussion',
+    selectedRoundKey: null,
+    seatFilterId: null,
+    stanceFilter: 'all',
+    candidateExpanded: false,
+    readerStatementId: null,
     highlightedStatementId: null,
     agentPickerOpen: false,
     expandedSeatId: null,
@@ -488,6 +526,11 @@ function clearStatementsState(state: PluginPanelState): void {
   state.followupDraft = null;
   state.locatedStatement = null;
   state.highlightedStatementId = null;
+  state.selectedRoundKey = null;
+  state.seatFilterId = null;
+  state.stanceFilter = 'all';
+  state.candidateExpanded = false;
+  state.readerStatementId = null;
 }
 
 function clearSelectedHistoryDetailState(state: PluginPanelState): void {
@@ -511,6 +554,11 @@ function clearSelectedHistoryDetailState(state: PluginPanelState): void {
   state.historyLocatedStatement = null;
   state.historyMeetingTab = 'conclusion';
   state.historyHighlightedStatementId = null;
+  state.historySelectedRoundKey = null;
+  state.historySeatFilterId = null;
+  state.historyStanceFilter = 'all';
+  state.historyCandidateExpanded = false;
+  state.historyReaderStatementId = null;
 }
 
 function clearAllHistoryState(state: PluginPanelState): void {
@@ -1642,10 +1690,11 @@ export function createPluginPanelController(
 
     async toggleStatementExpanded(statementId: string): Promise<void> {
       if (state.viewMode === 'history') {
-        const next = !state.historyExpandedStatements[statementId];
-        state.historyExpandedStatements[statementId] = next;
+        const isOpen = state.historyReaderStatementId === statementId;
+        state.historyReaderStatementId = isOpen ? null : statementId;
+        state.historyExpandedStatements[statementId] = !isOpen;
         notify(true);
-        if (next) {
+        if (!isOpen) {
           const cached = state.historyStatementTexts[statementId];
           if (!cached || (cached.error && !cached.text)) {
             await fetchHistoryStatementPage(statementId);
@@ -1653,10 +1702,11 @@ export function createPluginPanelController(
         }
         return;
       }
-      const next = !state.expandedStatements[statementId];
-      state.expandedStatements[statementId] = next;
+      const isOpen = state.readerStatementId === statementId;
+      state.readerStatementId = isOpen ? null : statementId;
+      state.expandedStatements[statementId] = !isOpen;
       notify(true);
-      if (next) {
+      if (!isOpen) {
         const cached = state.statementTexts[statementId];
         if (!cached || (cached.error && !cached.text)) {
           await fetchStatementPage(statementId);
@@ -1784,56 +1834,262 @@ export function createPluginPanelController(
 
     setMeetingTab(tab: MeetingViewTab): void {
       if (state.viewMode === 'history') {
-        if (state.historyMeetingTab === tab) return;
+        if (state.historyMeetingTab === tab && state.historyReaderStatementId === null) return;
         state.historyMeetingTab = tab;
+        state.historyReaderStatementId = null;
         notify(true);
         return;
       }
-      if (state.meetingTab === tab) return;
+      if (state.meetingTab === tab && state.readerStatementId === null) return;
       state.meetingTab = tab;
+      state.readerStatementId = null;
       notify(true);
+    },
+
+    setVisualMode(mode: VisualGraphMode): void {
+      if (state.visualMode === mode) return;
+      state.visualMode = mode;
+      notify(true);
+    },
+
+    replayCharge(): void {
+      state.chargeEpoch += 1;
+      notify(true);
+    },
+
+    selectRoundStep(roundKey: string): void {
+      const isHistory = state.viewMode === 'history';
+      if (roundKey === 'conclusion') {
+        if (isHistory) {
+          state.historyMeetingTab = 'conclusion';
+          state.historyReaderStatementId = null;
+        } else {
+          state.meetingTab = 'conclusion';
+          state.readerStatementId = null;
+        }
+        notify(true);
+        return;
+      }
+      if (isHistory) {
+        state.historyMeetingTab = 'discussion';
+        state.historySelectedRoundKey = roundKey;
+        state.historyStanceFilter = 'all';
+        state.historyCandidateExpanded = false;
+        state.historyReaderStatementId = null;
+      } else {
+        state.meetingTab = 'discussion';
+        state.selectedRoundKey = roundKey;
+        state.stanceFilter = 'all';
+        state.candidateExpanded = false;
+        state.readerStatementId = null;
+      }
+      notify(true);
+    },
+
+    toggleSeatFilter(seatId: string): void {
+      if (state.viewMode === 'history') {
+        state.historySeatFilterId = state.historySeatFilterId === seatId ? null : seatId;
+        if (state.historySeatFilterId && state.historyMeetingTab === 'conclusion') {
+          state.historyMeetingTab = 'discussion';
+        }
+        notify(true);
+        return;
+      }
+      state.seatFilterId = state.seatFilterId === seatId ? null : seatId;
+      if (state.seatFilterId && state.meetingTab === 'conclusion') {
+        state.meetingTab = 'discussion';
+      }
+      notify(true);
+    },
+
+    clearSeatFilter(): void {
+      if (state.viewMode === 'history') {
+        if (state.historySeatFilterId === null) return;
+        state.historySeatFilterId = null;
+        notify(true);
+        return;
+      }
+      if (state.seatFilterId === null) return;
+      state.seatFilterId = null;
+      notify(true);
+    },
+
+    setStanceFilter(filter: StanceFilterKind): void {
+      if (state.viewMode === 'history') {
+        if (state.historyStanceFilter === filter) return;
+        state.historyStanceFilter = filter;
+        notify(true);
+        return;
+      }
+      if (state.stanceFilter === filter) return;
+      state.stanceFilter = filter;
+      notify(true);
+    },
+
+    toggleCandidateExpanded(): void {
+      if (state.viewMode === 'history') {
+        state.historyCandidateExpanded = !state.historyCandidateExpanded;
+        notify(true);
+        return;
+      }
+      state.candidateExpanded = !state.candidateExpanded;
+      notify(true);
+    },
+
+    async openStatementReader(statementId: string, roundKey?: string): Promise<void> {
+      if (!statementId) return;
+      if (state.viewMode === 'history') {
+        if (!state.selectedHistoryMeetingId) return;
+        const listed = state.historyStatements.find((s) => s.statementId === statementId);
+        const targetRoundKey =
+          roundKey ??
+          (listed && state.selectedHistoryDetail
+            ? resolveStatementRoundKey(state.selectedHistoryDetail, state.historyStatements, listed)
+            : undefined);
+        if (targetRoundKey) {
+          state.historySelectedRoundKey = targetRoundKey;
+          state.historyMeetingTab = 'discussion';
+        }
+        state.historyReaderStatementId = statementId;
+        state.historyExpandedStatements[statementId] = true;
+        notify(true);
+        const cached = state.historyStatementTexts[statementId];
+        if (!cached || (cached.error && !cached.text)) {
+          await fetchHistoryStatementPage(statementId);
+        }
+        return;
+      }
+      if (state.panel?.state !== 'meeting') return;
+      const listed = state.statements.find((s) => s.statementId === statementId);
+      const targetRoundKey =
+        roundKey ??
+        (listed ? resolveStatementRoundKey(state.panel, state.statements, listed) : undefined);
+      if (targetRoundKey) {
+        state.selectedRoundKey = targetRoundKey;
+        state.meetingTab = 'discussion';
+      }
+      state.readerStatementId = statementId;
+      state.expandedStatements[statementId] = true;
+      notify(true);
+      const cached = state.statementTexts[statementId];
+      if (!cached || (cached.error && !cached.text)) {
+        await fetchStatementPage(statementId);
+      }
+    },
+
+    closeStatementReader(): void {
+      if (state.viewMode === 'history') {
+        if (state.historyReaderStatementId === null) return;
+        state.historyReaderStatementId = null;
+        notify(true);
+        return;
+      }
+      if (state.readerStatementId === null) return;
+      state.readerStatementId = null;
+      notify(true);
+    },
+
+    async stepStatementReader(delta: number): Promise<void> {
+      if (!Number.isInteger(delta) || delta === 0) return;
+      const isHistory = state.viewMode === 'history';
+      const panel = isHistory
+        ? state.selectedHistoryDetail
+        : state.panel?.state === 'meeting'
+          ? state.panel
+          : null;
+      const currentId = isHistory ? state.historyReaderStatementId : state.readerStatementId;
+      if (!panel || !currentId) return;
+      const stmts = isHistory ? state.historyStatements : state.statements;
+      const currentStmt = stmts.find((s) => s.statementId === currentId);
+      if (!currentStmt) return;
+      const siblingIds =
+        currentStmt.kind === 'followup_answer'
+          ? stmts.filter((s) => s.kind === 'followup_answer').map((s) => s.statementId)
+          : getReadableStatementIdsForRound(
+              panel,
+              stmts,
+              resolveStatementRoundKey(panel, stmts, currentStmt)
+            );
+      const idx = siblingIds.indexOf(currentId);
+      const nextId = idx >= 0 ? siblingIds[idx + delta] : undefined;
+      if (!nextId) return;
+      if (isHistory) {
+        state.historyReaderStatementId = nextId;
+        state.historyExpandedStatements[nextId] = true;
+        notify(true);
+        const cached = state.historyStatementTexts[nextId];
+        if (!cached || (cached.error && !cached.text)) {
+          await fetchHistoryStatementPage(nextId);
+        }
+      } else {
+        state.readerStatementId = nextId;
+        state.expandedStatements[nextId] = true;
+        notify(true);
+        const cached = state.statementTexts[nextId];
+        if (!cached || (cached.error && !cached.text)) {
+          await fetchStatementPage(nextId);
+        }
+      }
     },
 
     async locateStatement(statementId: string): Promise<void> {
       if (state.viewMode === 'history') {
         if (!state.selectedHistoryMeetingId) return;
+        const listed = state.historyStatements.find((s) => s.statementId === statementId);
         state.historyMeetingTab = 'discussion';
-        state.historyHighlightedStatementId = statementId;
-        state.historyLocatedStatement = state.historyStatements.some((s) => s.statementId === statementId)
-          ? null : statementId;
-        if (state.historyLocatedStatement === null) {
-          notify(true);
-          return;
+        if (listed && state.selectedHistoryDetail) {
+          state.historySelectedRoundKey = resolveStatementRoundKey(
+            state.selectedHistoryDetail,
+            state.historyStatements,
+            listed
+          );
         }
+        state.historySeatFilterId = null;
+        state.historyStanceFilter = 'all';
+        state.historyHighlightedStatementId = statementId;
+        state.historyLocatedStatement = listed ? null : statementId;
+        state.historyReaderStatementId = statementId;
         state.historyExpandedStatements[statementId] = true;
         notify(true);
         const cached = state.historyStatementTexts[statementId];
-        if (!cached || cached.loading || (cached.error && !cached.text)) await fetchHistoryStatementPage(statementId);
+        if (!cached || cached.loading || (cached.error && !cached.text)) {
+          await fetchHistoryStatementPage(statementId);
+        }
         return;
       }
       if (state.panel?.state !== 'meeting') return;
+      const listed = state.statements.find((s) => s.statementId === statementId);
       state.meetingTab = 'discussion';
-      state.highlightedStatementId = statementId;
-      state.locatedStatement = state.statements.some((s) => s.statementId === statementId)
-        ? null : statementId;
-      if (state.locatedStatement === null) {
-        notify(true);
-        return;
+      if (listed) {
+        state.selectedRoundKey = resolveStatementRoundKey(state.panel, state.statements, listed);
       }
+      state.seatFilterId = null;
+      state.stanceFilter = 'all';
+      state.highlightedStatementId = statementId;
+      state.locatedStatement = listed ? null : statementId;
+      state.readerStatementId = statementId;
       state.expandedStatements[statementId] = true;
       notify(true);
       const cached = state.statementTexts[statementId];
-      if (!cached || cached.loading || (cached.error && !cached.text)) await fetchStatementPage(statementId);
+      if (!cached || cached.loading || (cached.error && !cached.text)) {
+        await fetchStatementPage(statementId);
+      }
     },
 
     dismissLocatedStatement(): void {
       if (state.viewMode === 'history') {
         if (!state.historyLocatedStatement) return;
+        if (state.historyReaderStatementId === state.historyLocatedStatement) {
+          state.historyReaderStatementId = null;
+        }
         state.historyLocatedStatement = null;
         notify(true);
         return;
       }
       if (!state.locatedStatement) return;
+      if (state.readerStatementId === state.locatedStatement) {
+        state.readerStatementId = null;
+      }
       state.locatedStatement = null;
       notify(true);
     },
@@ -3305,7 +3561,14 @@ export function renderPluginPanelView(
           followupsLoadingMore: state.historyFollowupsLoadingMore,
           followupsError: state.historyFollowupsError,
           followupDetails: state.historyFollowupDetails,
-          locatedStatement: state.historyLocatedStatement
+          locatedStatement: state.historyLocatedStatement,
+          visualMode: state.visualMode,
+          chargeEpoch: state.chargeEpoch,
+          selectedRoundKey: state.historySelectedRoundKey,
+          seatFilterId: state.historySeatFilterId,
+          stanceFilter: state.historyStanceFilter,
+          candidateExpanded: state.historyCandidateExpanded,
+          readerStatementId: state.historyReaderStatementId
         });
       }
     }
@@ -3337,7 +3600,14 @@ export function renderPluginPanelView(
         meetingFollowupCapability: state.meetingFollowupCapability,
         activeComposerSourceId: state.followupDraft?.scope.referenceStatementId ?? null,
         composerOpen: Boolean(state.followupDraft?.open),
-        locatedStatement: state.locatedStatement
+        locatedStatement: state.locatedStatement,
+        visualMode: state.visualMode,
+        chargeEpoch: state.chargeEpoch,
+        selectedRoundKey: state.selectedRoundKey,
+        seatFilterId: state.seatFilterId,
+        stanceFilter: state.stanceFilter,
+        candidateExpanded: state.candidateExpanded,
+        readerStatementId: state.readerStatementId
       }) +
       `<details class="meeting-config-details" data-fold-id="meeting-config" ${keepConfigOpen ? 'open' : ''}>
         <summary><span class="disclosure-summary-left">${renderIcon('chevron', 'disclosure-chevron')}<span>准备配置</span></span></summary>
