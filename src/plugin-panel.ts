@@ -604,6 +604,7 @@ export function createPluginPanelController(
   const client: RefraPluginClient | null = bridge ? createRefraClient(bridge) : null;
   const now = options.now ?? Date.now;
   let requestSeq = 0;
+  let saveSeq = 0;
   let catalogSeq = 0;
   let statementsSeq = 0;
   let statementReadSeq = 0;
@@ -629,10 +630,12 @@ export function createPluginPanelController(
     now,
     notify,
     onInstalledReady: async () => {
-      await fetchAuthoritativeState('manual_reload');
+      await Promise.all([fetchAuthoritativeState('event_sync'), fetchAgentCatalog()]);
     },
     onRemoved: (removal) => {
       ++requestSeq;
+      ++saveSeq;
+      state.saveStatus = 'idle';
       ++statementsSeq;
       ++statementReadSeq;
       ++meetingHistorySeq;
@@ -1446,6 +1449,10 @@ export function createPluginPanelController(
     }
 
     const seq = ++requestSeq;
+    if (mode !== 'event_sync') {
+      ++saveSeq;
+      state.saveStatus = 'idle';
+    }
     const preserveView =
       mode !== 'initial' &&
       (state.hostStatus === 'ready' || state.hostStatus === 'integration');
@@ -1487,6 +1494,8 @@ export function createPluginPanelController(
           await catalogPromise;
           return;
         }
+        ++saveSeq;
+        state.saveStatus = 'idle';
         state.hostStatus = nextStatus;
         notify(true);
         await catalogPromise;
@@ -1527,6 +1536,8 @@ export function createPluginPanelController(
       prevProject !== null && sameProjectIdentity(prevProject, configRes.value.project);
 
     if (prevProject !== null && !isSameProject) {
+      ++saveSeq;
+      state.saveStatus = 'idle';
       ++historyListSeq;
       ++historyDetailSeq;
       ++historyStatementsSeq;
@@ -1914,6 +1925,11 @@ export function createPluginPanelController(
         return;
       }
 
+      if (state.followupDraft?.submitting || state.followupDraft?.submitError?.retrySameRequest) {
+        state.followupDraft = { ...state.followupDraft, open: true };
+        notify(true);
+        return;
+      }
       if (
         hasNonEmptyFollowupDraft(state.followupDraft) &&
         state.followupDraft!.scope.referenceStatementId !== statementId
@@ -1963,6 +1979,7 @@ export function createPluginPanelController(
     },
 
     async confirmSwitchFollowup(): Promise<void> {
+      if (state.followupDraft?.submitting || state.followupDraft?.submitError?.retrySameRequest) return;
       const targetId = state.followupDraft?.pendingSwitchStatementId;
       if (!targetId || state.panel?.state !== 'meeting') return;
       const panel = state.panel;
@@ -2024,7 +2041,7 @@ export function createPluginPanelController(
     },
 
     cancelFollowupComposer(): void {
-      if (!state.followupDraft || state.followupDraft.submitting) return;
+      if (!state.followupDraft || state.followupDraft.submitting || state.followupDraft.submitError?.retrySameRequest) return;
       ++targetCapSeq;
       state.followupDraft = null;
       state.followupTargetCapability = null;
@@ -2032,15 +2049,13 @@ export function createPluginPanelController(
     },
 
     async setFollowupTargetSeat(seatId: string): Promise<void> {
-      if (!state.followupDraft || state.followupDraft.submitting) return;
+      if (!state.followupDraft || state.followupDraft.submitting || state.followupDraft.submitError?.retrySameRequest) return;
       if (state.panel?.state !== 'meeting') return;
       if (!state.panel.configuration.seats.some((s) => s.seatId === seatId)) return;
       state.followupDraft = {
         ...state.followupDraft,
         targetSeatId: seatId,
-        submitError: state.followupDraft.submitError?.retrySameRequest
-          ? state.followupDraft.submitError
-          : null
+        submitError: null
       };
       state.followupTargetCapability = null;
       notify(true);
@@ -2048,13 +2063,11 @@ export function createPluginPanelController(
     },
 
     setFollowupQuestion(rawValue: string): void {
-      if (!state.followupDraft || state.followupDraft.submitting) return;
+      if (!state.followupDraft || state.followupDraft.submitting || state.followupDraft.submitError?.retrySameRequest) return;
       state.followupDraft = {
         ...state.followupDraft,
         question: rawValue,
-        submitError: state.followupDraft.submitError?.retrySameRequest
-          ? state.followupDraft.submitError
-          : null
+        submitError: null
       };
       notify(false);
     },
@@ -2124,7 +2137,7 @@ export function createPluginPanelController(
         return false;
       }
 
-      if (state.followupTargetCapability && !state.followupTargetCapability.enabled) {
+      if (!draft.submitError?.retrySameRequest && state.followupTargetCapability && !state.followupTargetCapability.enabled) {
         state.followupDraft = {
           ...draft,
           submitError: {
@@ -2475,14 +2488,14 @@ export function createPluginPanelController(
         configuration: payloadConfig
       };
 
-      const saveSeq = requestSeq;
+      const seq = ++saveSeq;
       state.saveStatus = 'saving';
       state.saveError = null;
       notify(true);
 
       const res = await client.saveConfiguration(input);
 
-      if (saveSeq !== requestSeq) {
+      if (seq !== saveSeq) {
         return false;
       }
 
@@ -2506,7 +2519,9 @@ export function createPluginPanelController(
       state.maxRoundsError = null;
       state.savedConfiguration = cloneConfiguration(payloadConfig);
       state.dirty = computeDirty(state);
-      state.remoteConfigNotice = null;
+      if (!state.remoteConfigNotice || state.remoteConfigNotice.revision <= res.value.revision) {
+        state.remoteConfigNotice = null;
+      }
       state.saveStatus = 'saved';
       state.saveError = null;
       notify(true);

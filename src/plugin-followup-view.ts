@@ -434,6 +434,8 @@ export function renderFollowupQueueCard(item: FollowupQueueCardView): string {
 export function renderFollowupComposer(input: FollowupComposerViewInput): string {
   const { draft, seats, referenceQuote, pendingSwitchQuote, capabilityDisabledReason } = input;
   if (!draft) return '';
+  const retryingOriginal = Boolean(draft.submitError?.retrySameRequest);
+  const locked = draft.submitting || retryingOriginal;
 
   // 收起但保留非空草稿时展示紧凑单行恢复条，避免草稿静默丢失或被误绑到新引用
   if (!draft.open) {
@@ -447,7 +449,7 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
       )}</span>
       <div class="draft-restore-actions">
         <button type="button" class="orca-btn orca-btn-outline is-compact" data-action="resume-followup-draft">继续编辑</button>
-        <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="discard-followup-draft">丢弃</button>
+        <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="discard-followup-draft" ${locked ? 'disabled' : ''}>丢弃</button>
       </div>
     </div>`;
   }
@@ -470,7 +472,7 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
     </div>`;
   }
 
-  const disabledBlockReason = capabilityDisabledReason;
+  const disabledBlockReason = retryingOriginal ? null : capabilityDisabledReason;
   const errorHtml = draft.submitError
     ? `<div class="composer-inline-error" role="alert">
         <span>${escapeHtml(draft.submitError.message)}</span>
@@ -490,7 +492,7 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
       })()
     : '<strong>已引用所选正式发言</strong>';
 
-  const targetDisabled = draft.submitting;
+  const targetDisabled = locked;
   const seatChipsHtml = seats
     .map((seat) => {
       const roleSummary = formatSeatRoleSummary(seat.role);
@@ -536,7 +538,7 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
           draft.submitting ? 'disabled' : ''
         }>收起</button>
         <button type="button" class="orca-btn orca-btn-ghost is-compact" data-action="cancel-followup" title="取消并清空草稿" ${
-          draft.submitting ? 'disabled' : ''
+          locked ? 'disabled' : ''
         }>取消</button>
       </div>
     </div>
@@ -550,7 +552,7 @@ export function renderFollowupComposer(input: FollowupComposerViewInput): string
       </div>
     </div>
     <textarea class="orca-textarea composer-textarea" id="followup-question-input" name="question" rows="2" maxlength="${MAX_FOLLOWUP_QUESTION_LENGTH}" aria-label="追问内容" placeholder="输入具体追问内容…" ${
-      draft.submitting || Boolean(disabledBlockReason) ? 'disabled' : ''
+      locked || Boolean(disabledBlockReason) ? 'disabled' : ''
     }>${escapeHtml(draft.question)}</textarea>
     <div class="composer-foot">
       <span class="composer-hint">仅目标席位回应 · Cmd/Ctrl+Enter · Esc 收起</span>

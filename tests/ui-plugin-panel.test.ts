@@ -923,4 +923,76 @@ describe('formal Orca plugin panel (decluttered UX, dynamic agent catalog, roles
     assert.equal(/https?:\/\//i.test(htmlWithoutSvgNs), false);
     assert.equal(/https?:\/\//i.test(pluginCss), false);
   });
+
+  it('accepts a save acknowledgement after its subscribed change notification starts a refresh', async () => {
+    const fake = createFakeWorkerBridge();
+    const request = fake.bridge.plugin.request.bind(fake.bridge.plugin);
+    const listeners: ((payload: unknown) => void)[] = [];
+    fake.bridge.plugin.on = (_name, listener) => {
+      listeners.push(listener);
+      return { dispose() {} };
+    };
+    let acknowledge!: () => void;
+    let notifyStarted!: () => void;
+    const acknowledgement = new Promise<void>((resolve) => { acknowledge = resolve; });
+    const notificationStarted = new Promise<void>((resolve) => { notifyStarted = resolve; });
+    fake.bridge.plugin.request = async (name, input) => {
+      const result = await request(name, input);
+      if (name === pluginRequests.saveConfiguration) {
+        for (const listener of listeners) listener({ projectId: TEST_PROJECT.projectId });
+        notifyStarted();
+        await acknowledgement;
+      }
+      return result;
+    };
+    const controller = createPluginPanelController(fake.bridge);
+    await controller.load();
+    const subscription = controller.subscribeEvents();
+    controller.addSeatFromAgent('claude');
+    controller.addSeatFromAgent('codex');
+    controller.setTopic('保存回执不能被自己的广播取消');
+    const saved = controller.save();
+    await notificationStarted;
+    acknowledge();
+    assert.equal(await saved, true);
+    assert.notEqual(controller.getState().saveStatus, 'saving');
+    assert.equal(controller.getState().dirty, false);
+    assert.equal(controller.getState().configRevision, 1);
+    assert.equal(controller.getState().savedConfiguration?.topic, '保存回执不能被自己的广播取消');
+    subscription.dispose();
+  });
+
+  it('does not apply a late save acknowledgement after switching projects', async () => {
+    const fake = createFakeWorkerBridge();
+    const request = fake.bridge.plugin.request.bind(fake.bridge.plugin);
+    let currentProject = TEST_PROJECT;
+    let acknowledge!: () => void;
+    const acknowledgement = new Promise<void>((resolve) => { acknowledge = resolve; });
+    fake.bridge.plugin.request = async (name, input) => {
+      if (name === pluginRequests.saveConfiguration) {
+        const submitted = input as SaveConfigurationInput;
+        await acknowledgement;
+        return { contractVersion, ok: true, value: { project: submitted.project, revision: 1 } };
+      }
+      if (currentProject !== TEST_PROJECT) {
+        if (name === pluginRequests.readPanel) return { contractVersion, ok: true, value: { project: currentProject, revision: 3, state: 'empty', binding: 'bound' } };
+        if (name === pluginRequests.readConfiguration) return { contractVersion, ok: true, value: { project: currentProject, revision: 3, configuration: { topic: '新项目配置', constraints: '', seats: [] } } };
+      }
+      return request(name, input);
+    };
+    const controller = createPluginPanelController(fake.bridge);
+    await controller.load();
+    controller.setTopic('旧项目的在途保存');
+    controller.addSeatFromAgent('claude');
+    controller.addSeatFromAgent('codex');
+    const saved = controller.save();
+    currentProject = { ...TEST_PROJECT, projectId: 'another-project', workspaceId: 'another-workspace' };
+    await controller.reload();
+    acknowledge();
+    assert.equal(await saved, false);
+    assert.equal(controller.getState().configRevision, 3);
+    assert.equal(controller.getState().savedConfiguration?.topic, '新项目配置');
+    assert.equal(controller.getState().draft.topic, '新项目配置');
+    assert.equal(controller.getState().dirty, false);
+  });
 });

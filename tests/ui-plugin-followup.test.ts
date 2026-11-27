@@ -347,8 +347,11 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
       }
     ];
 
+    let allowNewFollowups = true;
     const env = createFollowupBridge({
       panel: makeActiveMeetingSnapshot(),
+      capability: () => ({ contractVersion, ok: true, value: allowNewFollowups
+        ? { enabled: true } : { enabled: false, reason: 'budget_exhausted' } }),
       statements: () => ({ contractVersion, ok: true, value: { items: serverStatements, nextCursor: null } }),
       listFollowups: () => ({
         contractVersion,
@@ -408,6 +411,19 @@ describe('formal Orca plugin targeted follow-up UI (real contract, no simulated 
     assert.equal(controller.getState().followupDraft?.requestId, stableRequestId);
     assert.equal(controller.getState().followupDraft?.question, verbatimQuestion);
     assert.equal(controller.getState().followupDraft?.submitError?.retrySameRequest, true);
+    controller.setFollowupQuestion('不能改变已提交的问题');
+    await controller.setFollowupTargetSeat('seat-claude-1');
+    controller.cancelFollowupComposer();
+    assert.equal(controller.getState().followupDraft?.question, verbatimQuestion);
+    assert.equal(controller.getState().followupDraft?.targetSeatId, 'seat-codex-1');
+    assert.equal(controller.getState().followupDraft?.requestId, stableRequestId);
+    allowNewFollowups = false;
+    await controller.resumeFollowupDraft();
+    const retryHtml = renderPluginPanelView(controller.getState()).composerHtml;
+    const retryButton = /<button[^>]*id="followup-submit-btn"[^>]*>/.exec(retryHtml);
+    assert.ok(retryButton);
+    assert.equal(retryButton[0].includes('disabled'), false);
+    assert.match(renderPluginPanelView(controller.getState()).composerHtml, /<textarea[^>]*id="followup-question-input"[^>]*disabled/);
     assert.equal(
       renderPluginPanelView(controller.getState()).composerHtml.includes('重试原请求'),
       true

@@ -484,11 +484,19 @@ describe('D1 one-time installation authorization & settings removal flow', () =>
       plugin: {
         async request(name: string, input?: unknown): Promise<unknown> {
           if (name === integrationRequests.read) return integrationStatus;
-          if (name === integrationRequests.plan) return removePlan;
+          if (name === integrationRequests.plan) {
+            assert.ok(input && typeof input === 'object' && 'operation' in input);
+            return input.operation === 'remove'
+              ? removePlan : makeSamplePlan('install', { planId: 'plan-reenable', expiresAt: 1_700_000_060_000 });
+          }
           if (name === integrationRequests.remove) {
             removeCalls.push(input);
             integrationStatus = removalReceipt.state;
             return removalReceipt;
+          }
+          if (name === integrationRequests.apply) {
+            integrationStatus = { state: 'ready', mode: 'application' };
+            return integrationStatus;
           }
           if (integrationStatus.state !== 'ready') {
             return {
@@ -577,6 +585,11 @@ describe('D1 one-time installation authorization & settings removal flow', () =>
       renderPluginPanelView(controller.getState(), { nowMs }).bodyHtml.includes('id="integration-removal-receipt"'),
       false
     );
+    assert.equal(await controller.planInstallIntegration(), true);
+    assert.equal(await controller.applyInstallIntegration(), true);
+    assert.equal(controller.getState().hostStatus, 'ready');
+    assert.equal(controller.getState().draft.topic, '未保存草稿在移除后应保持');
+    assert.equal(controller.getState().dirty, true);
   });
 
   it('handles panelChanged integration sync safely: ignores events during in-flight apply and transitions smoothly to ready + catalog when enabled elsewhere', async () => {
