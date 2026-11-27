@@ -126,7 +126,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
       const issuedAt = now(), expiresAt = issuedAt + 60_000, id = randomUUID()
       pending = { ...current, id, caller, operation, issuedAt, expiresAt }
       return { planId: id, operation, expiresAt, scope: current.plan.scope, directories: current.plan.directories,
-        files: current.plan.changes, conflicts: current.plan.conflicts, resources: current.resources }
+        files: current.plan.changes, conflicts: operation === 'remove' ? current.plan.removalConflicts : current.plan.conflicts, resources: current.resources }
     } catch (error) { unavailable(error); throw error }
   }
   async function take(input: unknown, caller: string, operation: 'install' | 'remove') {
@@ -158,14 +158,23 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
   }
   async function remove(input: unknown, caller: string) {
     const current = await take(input, caller, 'remove')
-    await beforeChange(current.plan.runtime)
+    let removalStarted = false
     try {
-      await saveAuthorization({ version: 1, enabled: false, installationId: current.plan.identity.installationId, profileId: current.plan.identity.profileId })
-      state = { state: 'disabled', mode: 'inactive' }
-      applicationEnv = undefined
-      const result = await removeUserInstallation(current.plan, { approved: true })
+      const result = await removeUserInstallation(current.plan, { approved: true, beforeRemove: async () => {
+        await beforeChange(current.plan.runtime)
+        requireActive()
+        removalStarted = true
+        await saveAuthorization({ version: 1, enabled: false, installationId: current.plan.identity.installationId, profileId: current.plan.identity.profileId })
+        state = { state: 'disabled', mode: 'inactive' }
+        applicationEnv = undefined
+      } })
       return { ...result, state }
-    } catch (error) { unavailable(error); throw error }
+    } catch (cause) {
+      if (!removalStarted) throw cause
+      const error = state.state === 'disabled' ? new Error(`移除未完整完成；授权已禁用，部分 owned 文件可能已移除：${cause instanceof Error ? cause.message : String(cause)}`, { cause }) : cause
+      unavailable(error)
+      throw error
+    }
   }
   return { start, validate, plan: planRequest, apply, remove, read: () => state,
     failureCode: (): 'integration_required' | 'integration_unavailable' => lastAuthorization === null || lastAuthorization?.enabled === false ? 'integration_required' : 'integration_unavailable',

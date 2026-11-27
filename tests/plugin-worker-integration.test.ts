@@ -8,8 +8,10 @@ import test from 'node:test'
 import type { TestContext } from 'node:test'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import activate, { deactivate } from '../src/plugin/worker.ts'
-import type { IntegrationPlanView } from '../src/shared/integration-contract.ts'
+import type { IntegrationPlanView, IntegrationRemoval } from '../src/shared/integration-contract.ts'
 import type { IntegrationState, WorkerIntegrationDependencies } from '../src/plugin/worker-integration.ts'
+import { createRefraClient } from '../src/orca-bridge.ts'
+import { createInitialIntegrationState, createIntegrationCoordinator } from '../src/plugin-integration.ts'
 
 const requests = { read: 'refra.integration.read', plan: 'refra.integration.plan', apply: 'refra.integration.apply', remove: 'refra.integration.remove' }
 const authorizationKey = 'refra.integration.authorization.v1'
@@ -61,7 +63,7 @@ async function fixture(t: TestContext) {
     assert.ok(handler, `Missing private installation handler ${name}`)
     return await handler(input, { panel: { id: caller, contributionId: 'refra', surface: 'panel' }, signal: new AbortController().signal }) as T
   }
-  return { root, home, project, pkg, bin, env, deps, data, writes, logs, handlers, trace, statusFile, publicStatus, start, request,
+  return { root, home, project, pkg, bin, env, deps, orca, data, writes, logs, handlers, trace, statusFile, publicStatus, start, request,
     setTime: (value: number) => { clock = value }, setFocus: (value: string) => { focus = value }, setTruncated: (value: boolean) => { truncated.workspaces = value; truncated.projects = value }, roots, workspaces, truncated }
 }
 
@@ -209,8 +211,25 @@ test('authorized reload and package upgrade reuse IDs; remove disables refresh a
   assert.deepEqual(await readFile(first.application.metadataPath), context)
   const skill = join(f.home, '.agents/skills/refra/SKILL.md')
   await writeFile(skill, 'user modified skill')
-  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'remove' })
-  await f.request(requests.remove, { planId: plan.planId })
+  const client = createRefraClient({ plugin: { request: f.request } })
+  const ui = createInitialIntegrationState()
+  ui.status = await f.request<IntegrationState>(requests.read)
+  let removal: IntegrationRemoval | undefined
+  const coordinator = createIntegrationCoordinator({ state: ui, getClient: () => client, now: () => 1000,
+    notify() {}, async onInstalledReady() {}, onRemoved(value) { removal = value } })
+  assert.equal(await coordinator.planRemove(), true)
+  assert.deepEqual(ui.pendingPlan?.conflicts, [])
+  const planId = ui.pendingPlan!.planId
+  assert.equal(await coordinator.applyRemove(), true)
+  assert.equal(ui.status?.state, 'disabled')
+  assert.ok(removal?.preserved.includes(skill))
+  assert.ok(removal?.removed.includes(join(first.application.installationRoot, 'entry.json')))
+  assert.ok(removal?.removed.includes(join(f.home, '.agents/skills/refra/install.json')))
+  assert.deepEqual(removal?.issues, [])
+  const disabledGrant = f.data.get(authorizationKey)
+  assert.ok(disabledGrant && typeof disabledGrant === 'object' && 'enabled' in disabledGrant)
+  assert.equal(disabledGrant.enabled, false)
+  await assert.rejects(f.request(requests.remove, { planId }), /计划|消费/)
   assert.equal((await f.request<IntegrationState>(requests.read)).state, 'disabled')
   assert.equal(await readFile(skill, 'utf8'), 'user modified skill')
   assert.deepEqual(f.data.get(identityKey), identity)
@@ -221,6 +240,120 @@ test('authorized reload and package upgrade reuse IDs; remove disables refresh a
   assert.equal((await f.request<IntegrationState>(requests.read)).state, 'disabled')
   assert.equal(await readFile(f.trace, 'utf8'), trace)
   assert.equal(await readFile(skill, 'utf8'), 'user modified skill')
+})
+
+for (const blocker of ['publication', 'foreign-application-owner', 'missing-application-owner', 'foreign-skill-owner', 'missing-skill-owner'] as const) {
+  test(`remove preserves authorization and files when blocked by ${blocker}`, async t => {
+    const f = await fixture(t)
+    await f.start()
+    const installed = await install(f)
+    assert.ok(installed.application)
+    const app = installed.application.installationRoot, skill = join(f.home, '.agents/skills/refra')
+    const marker = join(blocker.includes('skill') ? skill : app, '.refra-owner.json')
+    const claim = join(app, '.refra-installing')
+    if (blocker === 'publication') await writeFile(claim, 'interrupted publication')
+    else if (blocker.startsWith('missing')) await rm(marker)
+    else {
+      const owner = JSON.parse(await readFile(marker, 'utf8'))
+      await writeFile(marker, JSON.stringify({ ...owner, installationId: 'foreign-installation' }))
+    }
+    const grant = structuredClone(f.data.get(authorizationKey)), writes = f.writes.length
+    const paths = [join(app, 'application.json'), join(app, 'entry.json'), join(skill, 'SKILL.md'), join(skill, 'install.json')]
+    const bytes = await Promise.all(paths.map(path => readFile(path)))
+    if (blocker.includes('application')) {
+      await assert.rejects(f.request(requests.plan, { operation: 'remove' }), /owned|身份/)
+    } else {
+      const client = createRefraClient({ plugin: { request: f.request } })
+      const ui = createInitialIntegrationState()
+      ui.status = installed
+      const coordinator = createIntegrationCoordinator({ state: ui, getClient: () => client, now: () => 1000,
+        notify() {}, async onInstalledReady() {}, onRemoved() { assert.fail('Blocked removal must not complete') } })
+      assert.equal(await coordinator.planRemove(), true)
+      assert.ok(ui.pendingPlan!.conflicts.length > 0)
+      assert.equal(await coordinator.applyRemove(), false)
+      await assert.rejects(f.request(requests.remove, { planId: ui.pendingPlan!.planId }), /冲突|占用|owner/)
+    }
+    assert.deepEqual(f.data.get(authorizationKey), grant)
+    assert.equal(f.writes.length, writes)
+    assert.deepEqual(await Promise.all(paths.map(path => readFile(path))), bytes)
+    if (blocker === 'publication') assert.equal(await readFile(claim, 'utf8'), 'interrupted publication')
+    else if (blocker.startsWith('missing')) await assert.rejects(readFile(marker), { code: 'ENOENT' })
+    else assert.equal(JSON.parse(await readFile(marker, 'utf8')).installationId, 'foreign-installation')
+  })
+}
+
+for (const change of ['caller', 'expiry', 'operation', 'publication-after-plan'] as const) {
+  test(`remove plan refuses ${change} without disabling authorization or removing entries`, async t => {
+    const f = await fixture(t)
+    await f.start()
+    const installed = await install(f)
+    assert.ok(installed.application)
+    const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'remove' })
+    const grant = structuredClone(f.data.get(authorizationKey)), writes = f.writes.length
+    const entry = join(installed.application.installationRoot, 'entry.json'), bytes = await readFile(entry)
+    if (change === 'expiry') f.setTime(plan.expiresAt + 1)
+    if (change === 'publication-after-plan') await writeFile(join(installed.application.installationRoot, '.refra-installing'), 'new publication')
+    await assert.rejects(f.request(change === 'operation' ? requests.apply : requests.remove, { planId: plan.planId }, change === 'caller' ? 'another-panel' : 'installation-panel'), /计划|caller|过期|变化/)
+    await assert.rejects(f.request(requests.remove, { planId: plan.planId }), /计划|消费/)
+    assert.deepEqual(f.data.get(authorizationKey), grant)
+    assert.equal(f.writes.length, writes)
+    assert.deepEqual(await readFile(entry), bytes)
+  })
+}
+
+test('remove reports an unknown authorization write without publishing file removals or retrying the plan', async t => {
+  const f = await fixture(t)
+  await f.start()
+  const installed = await install(f)
+  assert.ok(installed.application)
+  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'remove' })
+  const paths = [installed.application.metadataPath, join(installed.application.installationRoot, 'entry.json'), join(f.home, '.agents/skills/refra/SKILL.md'), join(f.home, '.agents/skills/refra/install.json')]
+  const bytes = await Promise.all(paths.map(path => readFile(path)))
+  const set = f.orca.storage.set
+  f.orca.storage.set = async (key, value) => {
+    if (key === authorizationKey && value && typeof value === 'object' && 'enabled' in value && value.enabled === false) {
+      assert.ok((await readFile(join(installed.application!.installationRoot, '.refra-installing'), 'utf8')).includes('installationId'))
+      await set(key, value)
+      throw new Error('storage reply lost after write')
+    }
+    await set(key, value)
+  }
+  await assert.rejects(f.request(requests.remove, { planId: plan.planId }), /授权.*未知/)
+  assert.equal((await f.request<IntegrationState>(requests.read)).state, 'unavailable')
+  const disabledGrant = f.data.get(authorizationKey)
+  assert.ok(disabledGrant && typeof disabledGrant === 'object' && 'enabled' in disabledGrant)
+  assert.equal(disabledGrant.enabled, false)
+  assert.deepEqual(await Promise.all(paths.map(path => readFile(path))), bytes)
+  await assert.rejects(readFile(join(installed.application.installationRoot, '.refra-installing')), { code: 'ENOENT' })
+  await assert.rejects(f.request(requests.remove, { planId: plan.planId }), /计划|消费/)
+})
+
+test('remove reports a partial failure after authorization without rolling back a concurrent user edit', async t => {
+  const f = await fixture(t)
+  await f.start()
+  const installed = await install(f)
+  assert.ok(installed.application)
+  const app = installed.application.installationRoot, marker = join(app, '.refra-owner.json')
+  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'remove' })
+  const skill = join(f.home, '.agents/skills/refra/SKILL.md'), originalSkill = await readFile(skill)
+  const set = f.orca.storage.set
+  f.orca.storage.set = async (key, value) => {
+    await set(key, value)
+    if (key === authorizationKey && value && typeof value === 'object' && 'enabled' in value && value.enabled === false) {
+      await writeFile(marker, 'user changed the marker after authorization')
+    }
+  }
+  await assert.rejects(f.request(requests.remove, { planId: plan.planId }), /移除未完整完成；授权已禁用/)
+  const state = await f.request<IntegrationState>(requests.read)
+  assert.equal(state.state, 'unavailable')
+  assert.match(state.detail!, /部分 owned 文件可能已移除/)
+  const disabledGrant = f.data.get(authorizationKey)
+  assert.ok(disabledGrant && typeof disabledGrant === 'object' && 'enabled' in disabledGrant)
+  assert.equal(disabledGrant.enabled, false)
+  await assert.rejects(readFile(join(app, 'entry.json')), { code: 'ENOENT' })
+  assert.equal(await readFile(marker, 'utf8'), 'user changed the marker after authorization')
+  assert.deepEqual(await readFile(skill), originalSkill)
+  await assert.rejects(readFile(join(app, '.refra-installing')), { code: 'ENOENT' })
 })
 
 test('missing authorization never automatically reinstalls an existing integration', async t => {

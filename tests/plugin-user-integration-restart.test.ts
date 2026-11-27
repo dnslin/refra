@@ -219,3 +219,55 @@ test('shared-only automatic refresh ignores newly created Agent-specific roots',
   assert.deepEqual(await files(f.home), before)
   assert.equal(f.writes(), 1)
 })
+
+test('remove revalidates ownership under its single publication claim before changing authorization', async t => {
+  const f = await fixture(t)
+  const plan = await integration.planUserInstallation(f.input)
+  const marker = join(f.home, '.agents/skills/refra/.refra-owner.json')
+  const owner = JSON.parse(await readFile(marker, 'utf8'))
+  const entry = await readFile(join(f.app, 'entry.json'))
+  f.input.queryStatus = async () => {
+    if (existsSync(f.claim)) await writeFile(marker, JSON.stringify({ ...owner, installationId: 'foreign-installation' }))
+    return status()
+  }
+  let removalAuthorized = false
+  await assert.rejects(integration.removeUserInstallation(plan, { approved: true, async beforeRemove() { removalAuthorized = true } }), /冲突|身份/)
+  assert.equal(removalAuthorized, false)
+  assert.deepEqual(await readFile(join(f.app, 'entry.json')), entry)
+  assert.equal(JSON.parse(await readFile(marker, 'utf8')).installationId, 'foreign-installation')
+  assert.equal(existsSync(f.claim), false)
+})
+
+test('remove holds the publication claim before authorization and preserves edits made during authorization', async t => {
+  const f = await fixture(t)
+  const plan = await integration.planUserInstallation(f.input)
+  const skill = join(f.home, '.agents/skills/refra/SKILL.md')
+  const removed = await integration.removeUserInstallation(plan, { approved: true, async beforeRemove() {
+    assert.ok(existsSync(f.claim))
+    await assert.rejects(writeFile(f.claim, 'competing publication', { flag: 'wx' }), { code: 'EEXIST' })
+    await writeFile(skill, 'user edit while authorization is saved')
+  } })
+  assert.equal(await readFile(skill, 'utf8'), 'user edit while authorization is saved')
+  assert.ok(removed.preserved.includes(skill))
+  assert.ok(removed.removed.includes(join(f.app, 'entry.json')))
+  assert.equal(existsSync(f.claim), false)
+})
+
+test('edited owned files only block installation while publication claims also block removal authorization', async t => {
+  const f = await fixture(t)
+  const skill = join(f.home, '.agents/skills/refra/SKILL.md')
+  await writeFile(skill, 'user modified the owned skill')
+  const dirty = await integration.planUserInstallation(f.input)
+  assert.ok(dirty.conflicts.some(message => message.includes('SKILL.md')))
+  assert.deepEqual(dirty.removalConflicts, [])
+  await assert.rejects(integration.applyUserInstallation(dirty, { approved: true }), /冲突/)
+  await assert.rejects(integration.refreshUserInstallation(f.input), /冲突/)
+  await writeFile(f.claim, 'interrupted publication')
+  const blocked = await integration.planUserInstallation(f.input)
+  assert.ok(blocked.removalConflicts.some(message => /占用|中断/.test(message)))
+  let removalAuthorized = false
+  await assert.rejects(integration.removeUserInstallation(blocked, { approved: true, async beforeRemove() { removalAuthorized = true } }), /冲突|占用/)
+  assert.equal(removalAuthorized, false)
+  assert.equal(await readFile(f.claim, 'utf8'), 'interrupted publication')
+  assert.equal(await readFile(skill, 'utf8'), 'user modified the owned skill')
+})

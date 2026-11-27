@@ -33,6 +33,7 @@ export type InstallationPlan = {
   targets: Target[]
   changes: { path: string; action: 'create' | 'update' }[]
   conflicts: string[]
+  removalConflicts: string[]
 }
 const claimName = '.refra-installing'
 const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`
@@ -172,7 +173,8 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
   const entry: EntryMetadata = { version: 2, installationId: identity.installationId, profileId: identity.profileId, runtimeId, appPid, contextPath: runtime.metadataPath,
     clientArgv: [...input.resources.clientCommand, '--application'], launcherArgv: [...input.resources.entryCommand, join(app, 'entry.json')] }
   const context = { version: 1, installationRoot: app, installationId: identity.installationId, profileId: identity.profileId }
-  const conflicts: string[] = [], targets: Target[] = [], directories: string[] = []
+  const conflicts: string[] = [], removalConflicts: string[] = [], targets: Target[] = [], directories: string[] = []
+  const blockingConflict = (message: string) => { conflicts.push(message); removalConflicts.push(message) }
   for (const [directory, hosts] of selected) {
     const contents: Record<string, string> = hosts.includes('application') ? { 'application.json': json(context), 'entry.json': json(entry) } : { 'SKILL.md': input.resources.skillTemplate ?? skillTemplate, 'install.json': json(entry) }
     const files: PlannedFile[] = []
@@ -181,31 +183,32 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
       directories.push(...await missingDirectories(directory), directory)
       const existing = (await readdir(directory).catch((error): string[] => { if (isMissing(error)) return []; throw error }))
         .filter(name => !(heldClaim && directory === app && name === claimName))
-      if (existing.includes(claimName)) conflicts.push(`发布占用/中断记录尚在；未判断其进程仍运行：${join(directory, claimName)}`)
+      if (existing.includes(claimName)) blockingConflict(`发布占用/中断记录尚在；未判断其进程仍运行：${join(directory, claimName)}`)
       marker = await readOwnedFile(join(directory, ownerFilename))
       if (marker) {
         owner = parseOwner(marker.text)
-        if (!storedIdentity) conflicts.push(`既有 owned 安装缺少持久身份；不会重建身份：${directory}`)
-        if (owner.installationId !== identity.installationId || owner.profileId !== identity.profileId) conflicts.push(`目录属于另一个组件身份：${directory}`)
+        if (!storedIdentity) blockingConflict(`既有 owned 安装缺少持久身份；不会重建身份：${directory}`)
+        if (owner.installationId !== identity.installationId || owner.profileId !== identity.profileId) blockingConflict(`目录属于另一个组件身份：${directory}`)
         if (owner.runtimeId !== null && (owner.runtimeId !== runtimeId || owner.appPid !== appPid)) {
-          if (owner.runtimeId === runtimeId || owner.appPid === appPid) conflicts.push(`实例/PID 变化无法证明旧应用已退出：${directory}`)
+          if (owner.runtimeId === runtimeId || owner.appPid === appPid) blockingConflict(`实例/PID 变化无法证明旧应用已退出：${directory}`)
           else {
             const previous = observeRuntimeProcess(owner.appPid!, input.signalProcess)
-            if (previous.state !== 'gone') conflicts.push(`旧实例仍存活或状态 unknown（${previous.reason ?? previous.state}），拒绝覆盖：${directory}`)
+            if (previous.state !== 'gone') blockingConflict(`旧实例仍存活或状态 unknown（${previous.reason ?? previous.state}），拒绝覆盖：${directory}`)
           }
         }
         for (const [name, hash] of Object.entries(owner.files)) {
           const current = await readOwnedFile(join(directory, name))
-          if (!(name in contents) || !current || current.sha !== hash) conflicts.push(`owned 文件被用户修改、缺失或清单不合规：${join(directory, name)}`)
+          if (!(name in contents)) blockingConflict(`owned 文件清单不合规：${join(directory, name)}`)
+          else if (!current || current.sha !== hash) conflicts.push(`owned 文件被用户修改或缺失：${join(directory, name)}`)
         }
-      } else if (existing.length) conflicts.push(`非空外来目录没有本组件 owner marker：${directory}`)
+      } else if (existing.length) blockingConflict(`非空外来目录没有本组件 owner marker：${directory}`)
       for (const [name, content] of Object.entries(contents)) {
         const path = join(directory, name), previous = await readOwnedFile(path)
-        if (previous && !owner?.files[name]) conflicts.push(`外来同名文件不属于本组件：${path}`)
+        if (previous && !owner?.files[name]) blockingConflict(`外来同名文件不属于本组件：${path}`)
         files.push({ path, content, previous })
       }
     } catch (error) {
-      conflicts.push(`${directory}：${error instanceof Error ? error.message : String(error)}`)
+      blockingConflict(`${directory}：${error instanceof Error ? error.message : String(error)}`)
     }
     const next: OwnerRecord = { version: 2, owner: integrationOwner, installationId: identity.installationId, profileId: identity.profileId, runtimeId, appPid,
       files: Object.fromEntries(Object.entries(contents).map(([name, content]) => [name, contentHash(content)])) }
@@ -216,7 +219,7 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
     }
     targets.push({ directory, hosts, files, owner })
   }
-  return { scope: 'user-current-local-instance', input, identity, runtime, runtimeId, appPid, persistedIdentity: storedIdentity !== undefined, directories: [...new Set(directories)], targets, conflicts,
+  return { scope: 'user-current-local-instance', input, identity, runtime, runtimeId, appPid, persistedIdentity: storedIdentity !== undefined, directories: [...new Set(directories)], targets, conflicts, removalConflicts,
     transientPaths: [join(app, claimName), ...targets.map(target => join(target.directory, '.refra-preserved-*'))],
     changes: targets.flatMap(target => target.files.filter(file => file.previous?.sha !== contentHash(file.content))
       .map(file => ({ path: file.path, action: file.previous ? 'update' as const : 'create' as const }))) }
@@ -341,19 +344,26 @@ export async function refreshUserInstallation(input: InstallationInput): Promise
   return publishInstallation(plan, true)
 }
 
-export async function removeUserInstallation(plan: InstallationPlan, approval: { approved: boolean }): Promise<{ removed: string[]; preserved: string[]; issues: { path: string; message: string }[] }> {
-  if (approval.approved !== true) throw new Error('移除用户级接入需要调用方显式批准。')
-  const current = await checkPlan(plan)
-  if (current.conflicts.some(message => message.includes(claimName))) throw new Error('发布占用/中断尚未处理，不能并发移除。')
-  const application = current.targets.find(target => target.hosts.includes('application'))?.owner
-  if (!application || application.installationId !== plan.identity.installationId || application.profileId !== plan.identity.profileId) {
+function checkRemoval(plan: InstallationPlan) {
+  const application = plan.targets.find(target => target.hosts.includes('application'))?.owner
+  if (!plan.persistedIdentity || !application || application.installationId !== plan.identity.installationId || application.profileId !== plan.identity.profileId) {
     throw new Error('没有本组件 owned 应用根；不会在外来目录创建移除占用文件。')
   }
+  if (plan.removalConflicts.length) throw new Error(`移除计划存在冲突：\n${plan.removalConflicts.join('\n')}`)
+}
+
+export async function removeUserInstallation(plan: InstallationPlan, approval: { approved: boolean; beforeRemove?: () => Promise<void> }): Promise<{ removed: string[]; preserved: string[]; issues: { path: string; message: string }[] }> {
+  if (approval.approved !== true) throw new Error('移除用户级接入需要调用方显式批准。')
+  const current = await checkPlan(plan)
+  checkRemoval(current)
   const release = await claim(current, false)
   const removed: string[] = [], preserved: string[] = []
   const issues: { path: string; message: string }[] = []
   try {
-    for (const target of current.targets) {
+    const locked = await checkPlan(plan, true)
+    checkRemoval(locked)
+    await approval.beforeRemove?.()
+    for (const target of locked.targets) {
       if (!target.owner || target.owner.installationId !== plan.identity.installationId || target.owner.profileId !== plan.identity.profileId) {
         preserved.push(target.directory)
         continue
