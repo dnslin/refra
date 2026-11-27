@@ -103,12 +103,16 @@ export class Followups {
     if (row?.meeting_id === meetingId) return { ...item(row), question: row.question }
   }
 
-  counts(meetingId: string) {
+  counts(meetingId: string, throughRound?: number) {
+    const boundary = throughRound === undefined ? '' : ` AND (f.candidate IS NULL OR EXISTS (
+      SELECT 1 FROM discussion_rounds d WHERE d.meeting_id=f.meeting_id
+        AND d.id=json_extract(f.candidate,'$.roundId') AND d.number<=?))`
+    const parameters = [Date.now() - queueTimeout, meetingId, ...(throughRound === undefined ? [] : [throughRound])]
     const result = this.exists ? this.db.prepare(`SELECT count(a.id) AS attempts,
       count(*) FILTER (WHERE a.id IS NULL AND f.reason IS NULL AND f.created_at>?) AS queued,
       count(*) FILTER (WHERE a.status IN ('reserved','dispatched','unknown')) AS unsettled
-      FROM followups f LEFT JOIN first_round_attempts a ON a.meeting_id=f.id WHERE f.meeting_id=?`)
-      .get(Date.now() - queueTimeout, meetingId) : undefined
+      FROM followups f LEFT JOIN first_round_attempts a ON a.meeting_id=f.id WHERE f.meeting_id=?${boundary}`)
+      .get(...parameters) : undefined
     return { attempts: Number(result?.attempts ?? 0), queued: Number(result?.queued ?? 0), unsettled: Number(result?.unsettled ?? 0) }
   }
 

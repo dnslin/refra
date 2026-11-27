@@ -168,7 +168,7 @@ export class MeetingStore {
   #projectMeeting(meeting: NewMeeting, discussion = this.discussions.latest(meeting.meetingId)): MeetingSummary {
     const first = this.firstRound.summary(meeting)
     const summary = discussion ? this.discussions.project(first, this.firstRound.summary(meeting, discussion.round.roundId), discussion.round) : first
-    const { attempts } = this.followups.counts(meeting.meetingId)
+    const { attempts } = this.followups.counts(meeting.meetingId, summary.discussion?.roundNumber)
     if (attempts && summary.budget) summary.budget.reservedCount += attempts
     return summary
   }
@@ -176,7 +176,7 @@ export class MeetingStore {
   visible(meeting: MeetingRecord): MeetingRecord
   visible(meeting: MeetingSummary): MeetingSummary
   visible(meeting: MeetingSummary): MeetingSummary {
-    const { queued, unsettled } = this.followups.counts(meeting.meetingId)
+    const { queued, unsettled } = this.followups.counts(meeting.meetingId, meeting.discussion?.roundNumber)
     if (!(queued || unsettled) || !meeting.conclusion) return meeting
     const { conclusion: _conclusion, ...pending } = meeting
     return { ...pending, phase: meeting.phase === 'stopped' ? 'stopped' : 'needs_attention' }

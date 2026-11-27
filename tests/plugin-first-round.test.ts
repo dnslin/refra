@@ -764,6 +764,94 @@ test('cross rounds count only exact revision votes and preserve history after cl
   assert.equal(value(await f.service.statement(f.scope, { meetingId: f.meetingId, statementId: item.statementId })).suggestion, '修订建议')
 })
 
+test('followups preserve earlier round conclusions and reservations while current projections share the full budget', async t => {
+  const f = await completedProposals(t, '正式来源', 5, 3, true)
+  const ask = { operation: 'claim-followup', meetingId: f.meetingId } as const
+  const submit = (requestId: string) => f.service.submitFollowup(f.scope, { meetingId: f.meetingId, inputVersion: f.inputVersion,
+    targetSeatId: '0', referenceStatementId: f.sourceStatementIds[0], requestId, question: `说明 ${requestId}` }, async () => true)
+  const answer = async (work: ProposalWork) => {
+    await f.send(f.dispatch(work))
+    const reply = value((await f.send(f.report(work, `msg_${work.attemptId}`, '仅回答问题，不替代投票'))).result)
+    assert.equal(reply.state, 'report_recorded')
+  }
+  assert.equal(value(await submit('before-discussion')).phase, 'queued')
+  const blindFollowup = (await f.send(ask)).grant
+  assert.ok(blindFollowup)
+  assert.equal(blindFollowup.followup?.candidate, undefined)
+  await answer(blindFollowup)
+  const open = (authorizationId: string, additionalCallLimit: number) => ({ operation: 'open-discussion', meetingId: f.meetingId,
+    inputVersion: f.inputVersion, authorizationId, additionalCallLimit, concurrencyLimit: 1, scopeConfirmation: '批准交叉讨论',
+    candidateText: authorizationId, sourceStatementIds: f.sourceStatementIds } as const)
+  const cast = async (round: DiscussionRound) => {
+    const discussion = { roundId: round.roundId, candidateId: round.candidate.candidateId, candidateRevision: round.candidate.revision }
+    for (const seatId of ['0', '1', '2']) {
+      const work = (await f.send({ ...f.claim(seatId), discussion } as HostAction)).grant
+      assert.ok(work)
+      await f.send(f.dispatch(work))
+      assert.equal(value((await f.send(f.report(work, `msg_${work.attemptId}`, '保留分歧', 'object'))).result).state, 'report_recorded')
+    }
+  }
+  const first = value((await f.send(open('first-round', 4))).result)
+  assert.equal(first.state, 'discussion_opened')
+  await cast(first.discussion)
+  assert.equal(value(await submit('first-candidate')).phase, 'queued')
+  const firstFollowup = (await f.send(ask)).grant
+  assert.ok(firstFollowup)
+  assert.equal(firstFollowup.followup?.candidate?.roundId, first.discussion.roundId)
+  await answer(firstFollowup)
+  const original = value(await f.service.history(f.scope, f.meetingId, first.discussion.roundId))
+  assert.equal(original.conclusion?.outcome, 'disagreement')
+  assert.deepEqual(original.budget, { callLimit: 9, concurrencyLimit: 1, reservedCount: 8 })
+  const second = value((await f.send(open('second-round', 3))).result)
+  assert.equal(second.state, 'discussion_opened')
+  await cast(second.discussion)
+  const assertProjections = async (reservedCount: number, pending: boolean) => {
+    const earlier = value(await f.service.history(f.scope, f.meetingId, first.discussion.roundId))
+    const earlierReceipt = value((await f.send({ operation: 'history', meetingId: f.meetingId, roundId: first.discussion.roundId })).result)
+    assert.equal(earlierReceipt.state, 'history')
+    for (const history of [earlier, earlierReceipt]) {
+      assert.equal(history.phase, original.phase)
+      assert.deepEqual(history.conclusion, original.conclusion)
+      assert.deepEqual(history.budget, original.budget)
+      assert.deepEqual(history.discussion, original.discussion)
+    }
+    const status = value((await f.send({ operation: 'status' })).result)
+    assert.equal(status.state, 'meeting')
+    const currentReceipt = value((await f.send({ operation: 'history', meetingId: f.meetingId })).result)
+    assert.equal(currentReceipt.state, 'history')
+    for (const current of [await f.read(), value(await f.service.history(f.scope, f.meetingId)),
+      value(await f.service.history(f.scope, f.meetingId, second.discussion.roundId)), status, currentReceipt]) {
+      assert.equal(current.phase, pending ? 'needs_attention' : 'disagreement')
+      assert.equal(current.conclusion?.outcome, pending ? undefined : 'disagreement')
+      assert.deepEqual(current.budget, { callLimit: 12, concurrencyLimit: 1, reservedCount })
+    }
+  }
+  await assertProjections(11, false)
+  assert.equal(value(await submit('second-candidate')).phase, 'queued')
+  await assertProjections(11, true)
+  const oversold = await submit('no-more-budget')
+  assert.ok(!oversold.ok && oversold.error.code === 'budget_exhausted')
+  assert.equal(error(await f.send({ operation: 'close', meetingId: f.meetingId })), 'followup_pending')
+  assert.equal(error(await f.send(open('blocked-round', 3))), 'followup_pending')
+  const currentFollowup = (await f.send(ask)).grant
+  assert.ok(currentFollowup)
+  assert.equal(currentFollowup.followup?.candidate?.roundId, second.discussion.roundId)
+  await assertProjections(12, true)
+  assert.equal(error(await f.send({ operation: 'close', meetingId: f.meetingId })), 'followup_pending')
+  assert.equal(error(await f.send(open('still-blocked-round', 3))), 'followup_pending')
+  await answer(currentFollowup)
+  await assertProjections(12, false)
+  assert.equal(value((await f.send({ operation: 'close', meetingId: f.meetingId })).result).state, 'closed')
+  const closed = value(await f.service.history(f.scope, f.meetingId))
+  assert.equal(closed.budget?.reservedCount, 12)
+  assert.equal(closed.conclusion?.outcome, 'disagreement')
+  const earlierClosed = value(await f.service.history(f.scope, f.meetingId, first.discussion.roundId))
+  assert.deepEqual(earlierClosed.budget, original.budget)
+  assert.deepEqual(earlierClosed.conclusion, original.conclusion)
+  assert.deepEqual(value(await f.service.listHistory(f.scope, {})), { items: [{ meetingId: f.meetingId, closedAt: closed.closedAt,
+    topic: closed.topic, seatCount: 3, outcome: 'disagreement' }], nextCursor: null })
+})
+
 test('round limits are independent of model calls and only new approval expands the total', async t => {
   const f = await completedProposals(t, '首轮-', 5, 1)
   const open = { operation: 'open-discussion', meetingId: f.meetingId, inputVersion: 1,
