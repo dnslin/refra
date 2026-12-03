@@ -9,6 +9,7 @@ export const pluginRequests = {
   listStatements: 'refra.statements.list',
   readStatement: 'refra.statement.read',
   readMeeting: 'refra.meeting.read',
+  readDecisionPackage: 'refra.decision-package.read',
   listHistory: 'refra.history.list',
   followupCapability: 'refra.followup.capability',
   submitFollowup: 'refra.followup.submit',
@@ -80,7 +81,7 @@ export type FollowupItem = FollowupTarget & {
   requestId: string; phase: FollowupPhase; createdAt: number; reminder: FollowupReminder
   reason?: PluginFailureCode; answerStatementId?: string
 }
-export type FollowupDetail = FollowupItem & { question: string }
+export type FollowupDetail = FollowupItem & { question: string; candidate?: DiscussionRef }
 export type FollowupListQuery = { meetingId: string; after?: number }
 export type FollowupList = { items: FollowupItem[]; nextCursor: number | null }
 export type FollowupReadQuery = { meetingId: string; requestId: string }
@@ -115,6 +116,25 @@ export type MeetingSummary = {
 }
 
 export type MeetingHistory = MeetingSummary & { closedAt: number | null; hostSummary?: string }
+
+export type DecisionRound = {
+  round: DiscussionRound
+  scopeConfirmation: string
+  materialStatementIds: string[]
+  phase: MeetingPhase
+  conclusion?: MeetingConclusion
+  seatProgress: MeetingSummary['seatProgress']
+  budget: MeetingSummary['budget']
+}
+export type DecisionStatement = ProposalStatement & { text: string; suggestion?: string }
+export type DecisionPackage = {
+  readAt: number
+  meeting: Omit<MeetingHistory, 'closedAt'> & { closedAt: number }
+  rounds: DecisionRound[]
+  statements: DecisionStatement[]
+  followups: FollowupDetail[]
+}
+export type DecisionPackageResult = { package: DecisionPackage; markdown: string }
 
 export type MeetingHistoryCursor = { closedAt: number; meetingId: string }
 export type MeetingHistoryListQuery = { before?: MeetingHistoryCursor }
@@ -202,7 +222,7 @@ export type FieldError = {
 export type PluginFailureCode = 'invalid_input' | 'project_unresolved' | 'project_changed'
   | 'revision_conflict' | 'storage_unavailable' | 'not_implemented'
   | 'sqlite_unavailable' | 'host_binding_required' | 'host_binding_expired' | 'host_binding_unverified'
-  | 'active_meeting_exists' | 'meeting_not_found' | 'meeting_in_flight' | 'request_id_conflict'
+  | 'active_meeting_exists' | 'meeting_not_found' | 'meeting_not_closed' | 'meeting_in_flight' | 'request_id_conflict'
   | 'command_id_conflict' | 'command_expired' | 'protocol_invalid' | 'receipt_pending' | 'project_root_unverified'
   | 'agent_catalog_unavailable' | 'agent_unavailable'
   | 'budget_required' | 'budget_exhausted' | 'concurrency_limit' | 'claim_unavailable'
@@ -228,6 +248,7 @@ declare module 'orca' {
     [pluginRequests.listStatements]: { input: StatementsQuery; output: PluginResult<StatementsWindow> }
     [pluginRequests.readStatement]: { input: StatementQuery; output: PluginResult<StatementPage> }
     [pluginRequests.readMeeting]: { input: { meetingId: string; roundId?: string }; output: PluginResult<MeetingHistory> }
+    [pluginRequests.readDecisionPackage]: { input: { meetingId: string }; output: PluginResult<DecisionPackageResult> }
     [pluginRequests.listHistory]: { input: MeetingHistoryListQuery; output: PluginResult<MeetingHistoryList> }
     [pluginRequests.followupCapability]: { input: FollowupTarget; output: PluginResult<FollowupCapability> }
     [pluginRequests.submitFollowup]: { input: FollowupSubmit; output: PluginResult<FollowupSubmitted> }

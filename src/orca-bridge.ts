@@ -12,6 +12,9 @@ import {
   type CallLimits,
   type ConfigurationSaved,
   type ConfigurationSnapshot,
+  type DecisionPackageResult,
+  type DecisionRound,
+  type DecisionStatement,
   type DiscussionRef,
   type DiscussionRound,
   type DiscussionStance,
@@ -110,6 +113,7 @@ export interface RefraPluginClient {
   listStatements(query: StatementsQuery): Promise<ClientCallResult<StatementsWindow>>;
   readStatement(query: StatementQuery): Promise<ClientCallResult<StatementPage>>;
   readMeeting(meetingId: string, roundId?: string): Promise<ClientCallResult<MeetingHistory>>;
+  readDecisionPackage(meetingId: string): Promise<ClientCallResult<DecisionPackageResult>>;
   listHistory(query?: MeetingHistoryListQuery): Promise<ClientCallResult<MeetingHistoryList>>;
   followupCapability(target: FollowupTarget): Promise<ClientCallResult<FollowupCapability>>;
   submitFollowup(input: FollowupSubmit): Promise<ClientCallResult<FollowupSubmitted>>;
@@ -140,6 +144,7 @@ const VALID_FAILURE_CODES = new Set<PluginFailureCode>([
   'host_binding_unverified',
   'active_meeting_exists',
   'meeting_not_found',
+  'meeting_not_closed',
   'meeting_in_flight',
   'request_id_conflict',
   'command_id_conflict',
@@ -767,7 +772,10 @@ function isFollowupItem(value: unknown): value is FollowupItem {
 }
 
 function isFollowupDetail(value: unknown): value is FollowupDetail {
-  return isFollowupItem(value) && typeof (value as Record<string, unknown>).question === 'string';
+  if (!isRecord(value)) return false;
+  const { question, candidate } = value;
+  return isFollowupItem(value) && typeof question === 'string' &&
+    (candidate === undefined || isDiscussionRef(candidate));
 }
 
 function isFollowupList(value: unknown): value is FollowupList {
@@ -849,6 +857,27 @@ function isStatementPage(value: unknown): value is StatementPage {
     (value.nextOffset === null || isNonNegativeInteger(value.nextOffset)) &&
     (value.suggestion === undefined || typeof value.suggestion === 'string')
   );
+}
+
+function isDecisionStatement(value: unknown): value is DecisionStatement {
+  return isRecord(value) && isProposalStatementFields(value) && typeof value.text === 'string' &&
+    (value.suggestion === undefined || typeof value.suggestion === 'string');
+}
+
+function isDecisionRound(value: unknown): value is DecisionRound {
+  return isRecord(value) && isDiscussionRound(value.round) && typeof value.scopeConfirmation === 'string' &&
+    isStringArray(value.materialStatementIds) && isMeetingPhase(value.phase) &&
+    (value.conclusion === undefined || isMeetingConclusion(value.conclusion)) &&
+    Array.isArray(value.seatProgress) && value.seatProgress.every(isSeatProgressEntry) && isMeetingBudget(value.budget);
+}
+
+function isDecisionPackageResult(value: unknown): value is DecisionPackageResult {
+  if (!isRecord(value) || typeof value.markdown !== 'string' || !isRecord(value.package)) return false;
+  const data = value.package;
+  return isNonNegativeInteger(data.readAt) && isMeetingHistory(data.meeting) && data.meeting.closedAt !== null &&
+    Array.isArray(data.rounds) && data.rounds.every(isDecisionRound) &&
+    Array.isArray(data.statements) && data.statements.every(isDecisionStatement) &&
+    Array.isArray(data.followups) && data.followups.every(isFollowupDetail);
 }
 
 function isConfigurationSnapshot(value: unknown): value is ConfigurationSnapshot {
@@ -1096,6 +1125,15 @@ export function createRefraClient(bridge: OrcaFrameHostBridge): RefraPluginClien
         const input = roundId ? { meetingId, roundId } : { meetingId };
         const raw = await bridge.plugin.request(pluginRequests.readMeeting, input);
         return parsePluginResult(raw, isMeetingHistory);
+      } catch (err) {
+        return { ok: false, error: formatTransportError(err) };
+      }
+    },
+
+    async readDecisionPackage(meetingId: string): Promise<ClientCallResult<DecisionPackageResult>> {
+      try {
+        const raw = await bridge.plugin.request(pluginRequests.readDecisionPackage, { meetingId });
+        return parsePluginResult(raw, isDecisionPackageResult);
       } catch (err) {
         return { ok: false, error: formatTransportError(err) };
       }

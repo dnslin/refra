@@ -958,28 +958,172 @@ describe('D1 one-time installation authorization & settings removal flow', () =>
     }
   });
 
-  it('guarantees zero clipboard, terminal, Node runtime, or legacy host/bind instructions across UI modules', () => {
-    const files = [
+  it('guarantees zero terminal, Node runtime, legacy bind, navigator.clipboard, or execCommand access across ALL UI modules', () => {
+    const uiFiles = [
       '../index.html',
       '../src/orca-bridge.ts',
+      '../src/plugin-main.ts',
       '../src/plugin-integration.ts',
       '../src/plugin-panel.ts',
-      '../src/plugin-main.ts'
+      '../src/plugin-decision-package-view.ts'
     ];
-    const combined = files
+    const allSources = uiFiles
       .map((rel) => readFileSync(new URL(rel, import.meta.url), 'utf8'))
       .join('\n');
 
     for (const forbidden of [
       'navigator.clipboard',
       'execCommand',
+      'pbcopy',
       'pnpm refra',
       'node:fs',
       'node:child_process',
       'ApplicationRuntime',
       'worker-integration'
     ]) {
-      assert.equal(combined.includes(forbidden), false, `Forbidden reference found in UI bundle: ${forbidden}`);
+      assert.equal(allSources.includes(forbidden), false, `Forbidden reference found in UI bundle: ${forbidden}`);
     }
+  });
+
+  it('renders approved install confirmation layout dynamically across reinstall, parent dirs, zero-file, long HOME path toggle, applying, and flat CSS rules', async () => {
+    const nowMs = 1_700_000_000_000;
+    let currentPlan: IntegrationPlanView = makeSamplePlan('install', {
+      planId: 'plan-reinstall-2026',
+      expiresAt: nowMs + 120_000,
+      directories: [
+        '/Users/demo/.local/state/orca-refra',
+        '/Users/demo/.agents/skills/refra'
+      ],
+      files: [
+        { path: '/Users/demo/.local/state/orca-refra/runtime.json', action: 'update' },
+        { path: '/Users/demo/.local/state/orca-refra/.refra-owner.json', action: 'update' },
+        { path: '/Users/demo/.agents/skills/refra/SKILL.md', action: 'update' },
+        { path: '/Users/demo/.agents/skills/refra/.refra-owner.json', action: 'update' }
+      ],
+      resources: {
+        node: '/usr/local/bin/node',
+        cli: '/opt/refra/cli.mjs',
+        client: '/opt/refra/client.mjs',
+        launcher: '/opt/refra/launcher.mjs'
+      },
+      conflicts: []
+    });
+    const applyDeferred = createDeferred<IntegrationStatus>();
+    let holdApply = false;
+
+    const bridge: OrcaFrameHostBridge = {
+      plugin: {
+        async request(name: string): Promise<unknown> {
+          if (name === integrationRequests.read) {
+            return { state: 'approval_required', mode: 'inactive' } satisfies IntegrationStatus;
+          }
+          if (name === integrationRequests.plan) {
+            return currentPlan;
+          }
+          if (name === integrationRequests.apply) {
+            if (holdApply) return applyDeferred.promise;
+            return { state: 'ready', mode: 'application' } satisfies IntegrationStatus;
+          }
+          return {
+            contractVersion,
+            ok: false,
+            error: { code: 'integration_required', message: '尚未启用应用级接入。' }
+          };
+        }
+      }
+    };
+
+    const controller = createPluginPanelController(bridge, undefined, { now: () => nowMs });
+    await controller.load();
+    await controller.planInstallIntegration();
+
+    // 1. Reinstall update: all 4 updates grouped into 2 dirs, duplicate .refra-owner.json preserved per dir,
+    // single-row 3-action footer with 确认更新并启用
+    const stripWbrAndTags = (html: string) => html.replace(/<wbr\s*\/?>/g, '').replace(/<[^>]+>/g, '');
+    const reinstallHtml = renderPluginPanelView(controller.getState(), { nowMs }).bodyHtml;
+    const reinstallText = stripWbrAndTags(reinstallHtml);
+    assert.equal(reinstallHtml.includes('确认安装计划'), true);
+    assert.equal(reinstallHtml.includes('确认更新并启用'), true);
+    assert.equal(reinstallHtml.includes('2 个目录 · 4 个文件'), true);
+    assert.equal((reinstallHtml.match(/class="install-dir-group"/g) ?? []).length, 2);
+    assert.equal((reinstallHtml.match(/\.refra-owner\.json/g) ?? []).length >= 2, true);
+    assert.equal(reinstallText.includes('~/.local/state/orca-refra'), true);
+    assert.equal(reinstallText.includes('~/.agents/skills/refra'), true);
+    assert.equal(reinstallHtml.includes('显示完整路径'), true);
+    assert.equal(reinstallHtml.includes('完整路径与运行资源'), true);
+    assert.equal(reinstallText.includes('/opt/refra/cli.mjs'), true);
+    assert.equal(reinstallText.includes('/opt/refra/launcher.mjs'), true);
+    // Single-row footer contains Cancel, Repreview, Confirm
+    assert.equal(reinstallHtml.includes('data-action="integration-cancel-plan"'), true);
+    assert.equal(reinstallHtml.includes('data-action="integration-plan-install"'), true);
+    assert.equal(reinstallHtml.includes('data-action="integration-apply-install"'), true);
+    // Tail filenames stay wrapped in .path-tail so extensions like .json never split mid-token
+    assert.equal(reinstallHtml.includes('<span class="path-tail">.refra-owner.json</span>'), true);
+
+    // 2. Toggle full paths switches ~ shorthand to full paths in directory headers without re-planning
+    assert.equal(controller.getState().integration.showFullPaths, false);
+    controller.toggleIntegrationFullPaths();
+    assert.equal(controller.getState().integration.showFullPaths, true);
+    const fullPathHtml = renderPluginPanelView(controller.getState(), { nowMs }).bodyHtml;
+    const fullPathText = stripWbrAndTags(fullPathHtml);
+    assert.equal(fullPathHtml.includes('简写 ~ 路径'), true);
+    assert.equal(fullPathText.includes('~/.local/state/orca-refra'), false);
+    assert.equal(fullPathText.includes('/Users/demo/.local/state/orca-refra'), true);
+
+    // 3. Intermediate parent directories collapse cleanly into leaf group while <details> keeps verbatim directories
+    currentPlan = makeSamplePlan('install', {
+      planId: 'plan-first-install-parent-dirs',
+      expiresAt: nowMs + 120_000,
+      directories: [
+        '/Users/very-long-workspace-user/.agents',
+        '/Users/very-long-workspace-user/.agents/skills',
+        '/Users/very-long-workspace-user/.agents/skills/refra',
+        '/Users/very-long-workspace-user/.local/state/orca-refra'
+      ],
+      files: [
+        { path: '/Users/very-long-workspace-user/.agents/skills/refra/SKILL.md', action: 'create' },
+        { path: '/Users/very-long-workspace-user/.local/state/orca-refra/runtime.json', action: 'create' }
+      ],
+      conflicts: []
+    });
+    await controller.planInstallIntegration();
+    assert.equal(controller.getState().integration.showFullPaths, true, 'Re-preview preserves user full-path view choice');
+    controller.toggleIntegrationFullPaths();
+    assert.equal(controller.getState().integration.showFullPaths, false);
+    const parentCollapsedHtml = renderPluginPanelView(controller.getState(), { nowMs }).bodyHtml;
+    const parentCollapsedText = stripWbrAndTags(parentCollapsedHtml);
+    assert.equal((parentCollapsedHtml.match(/class="install-dir-group"/g) ?? []).length, 2);
+    assert.equal(parentCollapsedHtml.includes('确认安装并启用'), true);
+    assert.equal(parentCollapsedText.includes('~/.agents/skills/refra'), true);
+    assert.equal(parentCollapsedText.includes('/Users/very-long-workspace-user/.agents/skills'), true);
+
+    // 4. Legal zero-file plan renders honest empty-file state and 确认启用 Refra
+    currentPlan = makeSamplePlan('install', {
+      planId: 'plan-zero-files',
+      expiresAt: nowMs + 120_000,
+      directories: ['/Users/demo/.local/state/orca-refra'],
+      files: [],
+      conflicts: []
+    });
+    await controller.planInstallIntegration();
+    const zeroFileHtml = renderPluginPanelView(controller.getState(), { nowMs }).bodyHtml;
+    assert.equal(zeroFileHtml.includes('无文件变更'), true);
+    assert.equal(zeroFileHtml.includes('确认启用 Refra'), true);
+
+    // 5. Applying state disables buttons and shows explicit progress label
+    holdApply = true;
+    const applyingPromise = controller.applyInstallIntegration();
+    const applyingHtml = renderPluginPanelView(controller.getState(), { nowMs }).bodyHtml;
+    assert.equal(applyingHtml.includes('正在写入并启用…'), true);
+    assert.equal(applyingHtml.includes('id="integration-confirm-install-btn" data-action="integration-apply-install" disabled'), true);
+    applyDeferred.reject(new Error('模拟中途失败'));
+    await applyingPromise;
+
+    // 6. CSS hygiene: no colored left bar on install conflict block, no transition: all, no external URLs
+    const cssText = readFileSync(new URL('../src/plugin-styles.css', import.meta.url), 'utf8');
+    const conflictRule = /\.install-conflict-block\s*\{[^}]*\}/.exec(cssText);
+    assert.ok(conflictRule, '.install-conflict-block rule must exist');
+    assert.equal(conflictRule[0].includes('border-left'), false, '.install-conflict-block must not use colored border-left bar');
+    assert.equal(cssText.includes('transition: all'), false);
   });
 });

@@ -10,9 +10,11 @@ import {
 import {
   createPluginPanelController,
   renderPluginPanelView,
+  type DecisionPackageViewMode,
   type PluginPanelState,
   type SeatEditableField
 } from './plugin-panel.ts';
+import { selectDecisionPackageRawElement } from './plugin-decision-package-view.ts';
 import {
   createStatementLocator,
   syncPanelInlineControls,
@@ -85,6 +87,10 @@ function focusSelector(selector: string): void {
   }
 }
 
+function isDecisionPackageViewMode(value: string | undefined): value is DecisionPackageViewMode {
+  return value === 'read' || value === 'raw-md' || value === 'raw-json';
+}
+
 function mountPluginPanel(): void {
   const bridge = detectOrcaHostBridge(window);
   syncInitialTheme(bridge !== null);
@@ -125,7 +131,36 @@ function mountPluginPanel(): void {
   let composerEditorScope: string | undefined;
   let hoveredBusSeatId: string | null = null;
   let prevReaderOpen = false;
+  let prevPackageOpen = false;
+  let savedHistoryScrollTop: number | null = null;
+  let pkgLocateFlashTimer: number | undefined;
   let lastAutoScrollKey = '';
+
+  disposables.push({
+    dispose() {
+      if (pkgLocateFlashTimer !== undefined) {
+        window.clearTimeout(pkgLocateFlashTimer);
+        pkgLocateFlashTimer = undefined;
+      }
+    }
+  });
+
+  function locatePackageEntry(targetId: string): void {
+    const el = document.getElementById(targetId);
+    if (!(el instanceof HTMLElement)) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    for (const prev of panelBody.querySelectorAll('.pkg-entry.is-locate-flash')) {
+      prev.classList.remove('is-locate-flash');
+    }
+    el.classList.add('is-locate-flash');
+    if (pkgLocateFlashTimer !== undefined) {
+      window.clearTimeout(pkgLocateFlashTimer);
+    }
+    pkgLocateFlashTimer = window.setTimeout(() => {
+      el.classList.remove('is-locate-flash');
+      pkgLocateFlashTimer = undefined;
+    }, 1600);
+  }
 
   function syncHorizontalViewportFocus(scrollKey: string): void {
     const stepper = panelBody.querySelector('.round-stepper');
@@ -203,17 +238,30 @@ function mountPluginPanel(): void {
     footerHost.textContent = view.footerHostText;
     footerMeta.textContent = view.footerMetaText;
 
+    const packageNowOpen = Boolean(
+      state.viewMode === 'history' &&
+        state.decisionPackageOpen &&
+        state.selectedHistoryDetail !== null &&
+        state.selectedHistoryDetail.closedAt !== null
+    );
     const readerNowOpen = Boolean(
       state.viewMode === 'history' ? state.historyReaderStatementId : state.readerStatementId
     );
-    if (readerNowOpen && !prevReaderOpen) {
+    if (packageNowOpen && !prevPackageOpen) {
+      savedHistoryScrollTop = prevScroll;
+      panelBody.scrollTop = 0;
+    } else if (!packageNowOpen && prevPackageOpen) {
+      panelBody.scrollTop = savedHistoryScrollTop ?? 0;
+      savedHistoryScrollTop = null;
+    } else if (readerNowOpen && !prevReaderOpen) {
       panelBody.scrollTop = 0;
     } else {
       panelBody.scrollTop = prevScroll;
     }
+    prevPackageOpen = packageNowOpen;
     prevReaderOpen = readerNowOpen;
 
-    if (!readerNowOpen) {
+    if (!readerNowOpen && !packageNowOpen) {
       const activeVisualMode = state.visualMode;
       const activeMeetingId =
         state.viewMode === 'history'
@@ -236,14 +284,17 @@ function mountPluginPanel(): void {
 
   let lastEditedFieldKey: string | undefined;
 
-  const controller = createPluginPanelController(bridge, (state, structural) => {
-    if (structural) {
-      renderFull(state);
-    } else {
-      patchInlineControls(state, lastEditedFieldKey);
+  const controller = createPluginPanelController(
+    bridge,
+    (state, structural) => {
+      if (structural) {
+        renderFull(state);
+      } else {
+        patchInlineControls(state, lastEditedFieldKey);
+      }
+      lastEditedFieldKey = undefined;
     }
-    lastEditedFieldKey = undefined;
-  });
+  );
 
   if (bridge) {
     disposables.push(controller.subscribeEvents());
@@ -359,6 +410,59 @@ function mountPluginPanel(): void {
       case 'reload-selected-history':
         void controller.reloadSelectedHistory();
         break;
+      case 'open-decision-package':
+        hoveredBusSeatId = null;
+        void controller.openDecisionPackage();
+        break;
+      case 'close-decision-package':
+        controller.closeDecisionPackage();
+        break;
+      case 'reload-decision-package':
+        void controller.reloadDecisionPackage();
+        break;
+      case 'toggle-decision-package-toc':
+        controller.toggleDecisionPackageToc();
+        break;
+      case 'jump-decision-package-chapter': {
+        const targetId = btn.dataset.target;
+        controller.toggleDecisionPackageToc(false);
+        if (targetId) {
+          const targetEl = document.getElementById(targetId);
+          if (targetEl instanceof HTMLElement) {
+            targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }
+        break;
+      }
+      case 'locate-decision-package-entry': {
+        const targetId = btn.dataset.target;
+        if (targetId) {
+          locatePackageEntry(targetId);
+        }
+        break;
+      }
+      case 'set-decision-package-view': {
+        const mode = btn.dataset.mode;
+        if (isDecisionPackageViewMode(mode)) {
+          controller.setDecisionPackageViewMode(mode);
+          panelBody.scrollTop = 0;
+        }
+        break;
+      }
+      case 'select-decision-package-raw': {
+        const curMode = controller.getState().decisionPackageViewMode;
+        if (curMode !== 'raw-md' && curMode !== 'raw-json') {
+          controller.setDecisionPackageViewMode('raw-md');
+        }
+        controller.setDecisionPackageRawSelected(true);
+        const ta = document.getElementById('pkg-raw-textarea');
+        if (ta instanceof HTMLTextAreaElement) {
+          selectDecisionPackageRawElement(ta);
+          ta.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          showToast('已全选，请按 ⌘C / Ctrl+C 复制');
+        }
+        break;
+      }
       case 'reload':
         void controller.reload();
         break;
@@ -596,6 +700,10 @@ function mountPluginPanel(): void {
         controller.dismissIntegrationRemoval();
         focusSelector('#integration-enable-btn');
         break;
+      case 'integration-toggle-full-paths':
+        controller.toggleIntegrationFullPaths();
+        focusSelector('[data-action="integration-toggle-full-paths"]');
+        break;
       case 'toggle-agent-picker':
         controller.toggleAgentPicker();
         if (controller.getState().agentPickerOpen) {
@@ -723,6 +831,18 @@ function mountPluginPanel(): void {
         return;
       }
       const st = controller.getState();
+      if (st.viewMode === 'history' && st.decisionPackageOpen) {
+        event.preventDefault();
+        if (st.decisionPackageTocOpen) {
+          controller.toggleDecisionPackageToc(false);
+        } else if (st.decisionPackageViewMode !== 'read') {
+          controller.setDecisionPackageViewMode('read');
+          panelBody.scrollTop = 0;
+        } else {
+          controller.closeDecisionPackage();
+        }
+        return;
+      }
       const activeReaderId =
         st.viewMode === 'history' ? st.historyReaderStatementId : st.readerStatementId;
       if (activeReaderId) {
@@ -740,6 +860,9 @@ function mountPluginPanel(): void {
       )
     ) {
       const st = controller.getState();
+      if (st.viewMode === 'history' && st.decisionPackageOpen) {
+        return;
+      }
       const activeReaderId =
         st.viewMode === 'history' ? st.historyReaderStatementId : st.readerStatementId;
       if (activeReaderId) {

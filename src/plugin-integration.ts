@@ -24,6 +24,7 @@ export interface IntegrationPanelState {
   error: ClientError | null;
   lastRemoval: IntegrationRemoval | null;
   advancedOpen: boolean;
+  showFullPaths: boolean;
 }
 
 export interface IntegrationOnboardingRenderInput {
@@ -70,7 +71,8 @@ export function createInitialIntegrationState(): IntegrationPanelState {
     planExpired: false,
     error: null,
     lastRemoval: null,
-    advancedOpen: false
+    advancedOpen: false,
+    showFullPaths: false
   };
 }
 
@@ -83,6 +85,7 @@ export interface IntegrationCoordinator {
   applyRemove(): Promise<boolean>;
   cancelPlan(): void;
   dismissRemoval(): void;
+  toggleShowFullPaths(): void;
 }
 
 export function createIntegrationCoordinator(deps: {
@@ -352,6 +355,11 @@ export function createIntegrationCoordinator(deps: {
       if (!state.lastRemoval) return;
       state.lastRemoval = null;
       notify(true);
+    },
+
+    toggleShowFullPaths(): void {
+      state.showFullPaths = !state.showFullPaths;
+      notify(true);
     }
   };
 }
@@ -374,11 +382,174 @@ export function formatPlanExpiryClock(expiresAt: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function describeScopeLabel(scope: string): string {
+function describeScopeShort(scope: string): string {
   if (scope === 'user-current-local-instance') {
-    return '当前本机 Orca 用户级实例（不写入业务项目）';
+    return '本机用户级';
   }
   return scope;
+}
+
+/**
+ * 仅在路径分隔符后插入 <wbr>，并将末段文件名包裹 .path-tail，
+ * 避免长路径将 application.json 或 .refra-installing 拆断。
+ */
+function formatBreakablePath(rawPath: string): string {
+  const idx = Math.max(rawPath.lastIndexOf('/'), rawPath.lastIndexOf('\\'));
+  if (idx >= 0 && idx < rawPath.length - 1) {
+    const head = escapeHtml(rawPath.slice(0, idx + 1)).replace(/([/\\])/g, '$1<wbr>');
+    const tail = escapeHtml(rawPath.slice(idx + 1));
+    return tail.length <= 36 ? `${head}<span class="path-tail">${tail}</span>` : `${head}${tail}`;
+  }
+  const escaped = escapeHtml(rawPath);
+  return escaped.length <= 36 ? `<span class="path-tail">${escaped}</span>` : escaped;
+}
+
+function splitPathSegments(fullPath: string): { readonly dir: string; readonly base: string } {
+  const idx = Math.max(fullPath.lastIndexOf('/'), fullPath.lastIndexOf('\\'));
+  if (idx <= 0) return { dir: '', base: fullPath };
+  return { dir: fullPath.slice(0, idx), base: fullPath.slice(idx + 1) };
+}
+
+function detectSharedHomePrefix(paths: readonly string[]): string | null {
+  if (paths.length === 0) return null;
+  const firstMatch = /^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)(?=[/\\]|$)/.exec(
+    paths[0]!
+  );
+  if (!firstMatch?.[1]) return null;
+  const candidate = firstMatch[1];
+  const allMatch = paths.every(
+    (p) => p === candidate || p.startsWith(`${candidate}/`) || p.startsWith(`${candidate}\\`)
+  );
+  return allMatch ? candidate : null;
+}
+
+function abbreviateHomePath(rawPath: string, homePrefix: string | null, useFull: boolean): string {
+  if (useFull || !homePrefix) return rawPath;
+  if (rawPath === homePrefix) return '~';
+  if (rawPath.startsWith(`${homePrefix}/`) || rawPath.startsWith(`${homePrefix}\\`)) {
+    return `~${rawPath.slice(homePrefix.length)}`;
+  }
+  return rawPath;
+}
+
+function isStrictAncestorDir(ancestor: string, descendant: string): boolean {
+  const a = ancestor.replace(/\\/g, '/').replace(/\/+$/, '');
+  const d = descendant.replace(/\\/g, '/').replace(/\/+$/, '');
+  return d.length > a.length && d.startsWith(`${a}/`);
+}
+
+function isKnownAppDir(dirPath: string): boolean {
+  return dirPath.replace(/\\/g, '/').replace(/\/+$/, '').endsWith('/orca-refra');
+}
+
+function isKnownSkillDir(dirPath: string): boolean {
+  return dirPath.replace(/\\/g, '/').replace(/\/+$/, '').endsWith('/skills/refra');
+}
+
+interface PlannedDirectoryGroup {
+  readonly dir: string;
+  readonly label: string;
+  readonly files: readonly {
+    readonly path: string;
+    readonly name: string;
+    readonly action: 'create' | 'update';
+  }[];
+}
+
+function buildInstallDirectoryGroups(plan: IntegrationPlanView): PlannedDirectoryGroup[] {
+  const uniqueDirs = [...new Set(plan.directories)];
+  const leafDirs = uniqueDirs.filter(
+    (dir) => !uniqueDirs.some((other) => other !== dir && isStrictAncestorDir(dir, other))
+  );
+
+  const groupMap = new Map<
+    string,
+    { readonly path: string; readonly name: string; readonly action: 'create' | 'update' }[]
+  >();
+  for (const dir of leafDirs) {
+    groupMap.set(dir, []);
+  }
+
+  for (const file of plan.files) {
+    let matchedDir: string | null = null;
+    for (const dir of leafDirs) {
+      if (isStrictAncestorDir(dir, file.path)) {
+        if (!matchedDir || dir.length > matchedDir.length) {
+          matchedDir = dir;
+        }
+      }
+    }
+    const targetDir = matchedDir ?? splitPathSegments(file.path).dir;
+    if (!groupMap.has(targetDir)) {
+      groupMap.set(targetDir, []);
+    }
+    const relName = matchedDir
+      ? file.path.slice(matchedDir.replace(/[/\\]+$/, '').length + 1)
+      : splitPathSegments(file.path).base;
+    groupMap.get(targetDir)!.push({
+      path: file.path,
+      name: relName,
+      action: file.action
+    });
+  }
+
+  const entries = [...groupMap.entries()];
+  const customTotal = entries.filter(([dir]) => !isKnownAppDir(dir) && !isKnownSkillDir(dir)).length;
+  let customIdx = 0;
+
+  return entries.map(([dir, files]) => {
+    let label: string;
+    if (isKnownAppDir(dir)) {
+      label = '应用数据目录';
+    } else if (isKnownSkillDir(dir)) {
+      label = '共享技能目录';
+    } else {
+      customIdx += 1;
+      label = customTotal > 1 ? `目标目录 #${customIdx}` : '目标目录';
+    }
+    return { dir, label, files };
+  });
+}
+
+function splitConflictDiagnostic(raw: string): {
+  readonly reason: string;
+  readonly path: string | null;
+} {
+  const match = /^([^：:]+)[：:]\s*(\/.+|[A-Za-z]:\\.+)$/.exec(raw);
+  if (!match?.[1] || !match[2]) return { reason: raw, path: null };
+  return { reason: match[1].trim(), path: match[2].trim() };
+}
+
+function buildInstallPlanLeadSentence(
+  plan: IntegrationPlanView,
+  expired: boolean,
+  hasConflicts: boolean,
+  busy: IntegrationBusyOperation,
+  expiryClock: string
+): string {
+  if (busy === 'applying') {
+    return '正在按已核对的计划写入本机用户级文件并启用 Refra，请等待后台完成。';
+  }
+  if (hasConflicts) {
+    return `检测到 ${plan.conflicts.length} 项冲突，暂不可确认安装；系统不会覆盖外来或被修改的文件。`;
+  }
+  if (expired) {
+    return expiryClock
+      ? `当前安装计划已于 ${expiryClock} 过期，不可直接确认；请点击下方「重新预览」核对最新磁盘状态。`
+      : '当前安装计划已过期，不可直接确认；请点击下方「重新预览」核对最新磁盘状态。';
+  }
+  const createCount = plan.files.filter((f) => f.action === 'create').length;
+  const updateCount = plan.files.filter((f) => f.action === 'update').length;
+  if (plan.files.length === 0) {
+    return '目标文件均已存在且与当前版本一致，本次无需写入文件；确认后直接启用本机用户级接入，不改动业务项目。';
+  }
+  if (createCount > 0 && updateCount === 0) {
+    return `将在以下本机用户级目录新建 ${createCount} 个接入文件以启用 Refra；不改动业务项目，不自动建会或调用成员。`;
+  }
+  if (updateCount > 0 && createCount === 0) {
+    return `将更新以下本机用户级目录中的 ${updateCount} 个接入文件（应用入口与共享技能元数据），不改动业务项目，不自动建会或调用成员。`;
+  }
+  return `将在以下本机用户级目录新建 ${createCount} 个、更新 ${updateCount} 个接入文件，不改动业务项目，不自动建会或调用成员。`;
 }
 
 export function describeIntegrationHeader(
@@ -438,22 +609,6 @@ function renderPathList(paths: readonly string[], emptyLabel: string): string {
     .join('')}</ul>`;
 }
 
-function renderPlannedFilesList(files: IntegrationPlanView['files']): string {
-  if (files.length === 0) {
-    return `<p class="integration-empty-note">目标文件均已存在且与当前版本一致，确认后直接激活本组件授权。</p>`;
-  }
-  return `<ul class="integration-file-list">${files
-    .map((file) => {
-      const actionLabel = file.action === 'create' ? '新建' : '更新';
-      const badgeCls = file.action === 'create' ? 'is-info' : 'is-warn';
-      return `<li class="integration-file-row">
-        <span class="stance-pill ${badgeCls}">${actionLabel}</span>
-        <code>${escapeHtml(file.path)}</code>
-      </li>`;
-    })
-    .join('')}</ul>`;
-}
-
 function renderConflictsBlock(conflicts: readonly string[]): string {
   if (conflicts.length === 0) return '';
   return `<div class="orca-callout is-error integration-conflicts" role="alert">
@@ -509,80 +664,220 @@ export function renderRemovalReceipt(removal: IntegrationRemoval): string {
 function renderInstallPlanCard(
   plan: IntegrationPlanView,
   busy: IntegrationBusyOperation,
-  expired: boolean
+  expired: boolean,
+  showFullPaths: boolean
 ): string {
   const isBusy = busy !== 'idle';
   const hasConflicts = plan.conflicts.length > 0;
   const confirmDisabled = isBusy || expired || hasConflicts;
-  const expiryText = formatPlanExpiryClock(plan.expiresAt);
+  const expiryClock = formatPlanExpiryClock(plan.expiresAt);
+  const groups = buildInstallDirectoryGroups(plan);
+  const allPaths = [...plan.directories, ...plan.files.map((f) => f.path)];
+  const homePrefix = detectSharedHomePrefix(allPaths);
 
-  const statusPillHtml = expired
-    ? '<span class="stance-pill is-warn">计划已过期</span>'
-    : hasConflicts
-      ? `<span class="stance-pill is-error">存在 ${plan.conflicts.length} 项冲突</span>`
-      : '<span class="stance-pill is-ok">可确认启用</span>';
+  const statusPillHtml =
+    busy === 'applying'
+      ? '<span class="stance-pill is-working">写入中</span>'
+      : expired
+        ? '<span class="stance-pill is-warn">计划已过期</span>'
+        : hasConflicts
+          ? `<span class="stance-pill is-error">${plan.conflicts.length} 项冲突</span>`
+          : '<span class="stance-pill is-ok">可确认</span>';
 
-  const expiredCalloutHtml = expired
-    ? `<div class="orca-callout is-warn" role="alert">
-        <div class="callout-title">${renderIcon('alert')}<span>当前安装计划已过期</span></div>
-        <p>为确保写入范围与当前磁盘一致，必须重新预览最新计划后再手动确认，系统不会自动确认新范围。</p>
-      </div>`
+  const leadSentence = buildInstallPlanLeadSentence(plan, expired, hasConflicts, busy, expiryClock);
+  const expiryMeta = expiryClock
+    ? expired
+      ? `已于 ${expiryClock} 过期`
+      : `有效期至 ${expiryClock}`
     : '';
 
-  return `<section class="integration-card integration-plan-card" id="integration-install-plan" aria-label="安装计划预览">
-    <div class="integration-card-head">
-      <div class="integration-card-title">${renderIcon('shield')}<h2>预览安装计划</h2></div>
-      ${statusPillHtml}
-    </div>
+  const conflictBlockHtml = hasConflicts
+    ? `<section class="install-conflict-block" role="alert" aria-label="安装冲突详情">
+        <div class="install-conflict-head">${renderIcon('alert')}<span>冲突详情（需先处理后再重新预览）</span></div>
+        <ul class="install-conflict-list">
+          ${plan.conflicts
+            .map((raw) => {
+              const parsed = splitConflictDiagnostic(raw);
+              return `<li class="install-conflict-item">
+                <span class="install-conflict-reason">${escapeHtml(parsed.reason)}</span>
+                ${
+                  parsed.path
+                    ? `<span class="install-conflict-path" title="${escapeHtml(
+                        parsed.path
+                      )}">${formatBreakablePath(parsed.path)}</span>`
+                    : ''
+                }
+              </li>`;
+            })
+            .join('')}
+        </ul>
+      </section>`
+    : '';
 
-    <div class="integration-meta-block">
-      <div class="integration-meta-row">
-        <span class="integration-meta-label">作用范围</span>
-        <span class="integration-meta-value">${escapeHtml(describeScopeLabel(plan.scope))}</span>
+  const totalFiles = plan.files.length;
+  const sectionSummary =
+    totalFiles === 0
+      ? `${groups.length} 个目录 · 无文件变更`
+      : `${groups.length} 个目录 · ${totalFiles} 个文件`;
+
+  const groupsHtml = groups
+    .map((group) => {
+      const shownDir = abbreviateHomePath(group.dir, homePrefix, showFullPaths);
+      const countText = group.files.length > 0 ? `${group.files.length} 个文件` : '无变更';
+      const listHtml =
+        group.files.length === 0
+          ? `<p class="install-zero-note">该目录内受管文件均与当前版本一致，无需写入。</p>`
+          : `<ul class="install-file-list">
+              ${group.files
+                .map((file) => {
+                  const actionLabel = file.action === 'create' ? '新增' : '更新';
+                  const actionCls = file.action === 'create' ? 'is-create' : 'is-update';
+                  return `<li class="install-file-item" title="${escapeHtml(file.path)}">
+                    <span class="install-file-name">${formatBreakablePath(file.name)}</span>
+                    <span class="install-file-action ${actionCls}">${actionLabel}</span>
+                  </li>`;
+                })
+                .join('')}
+            </ul>`;
+      return `<div class="install-dir-group">
+        <div class="install-dir-head">
+          <div class="install-dir-title-row">
+            <span class="install-dir-label">${escapeHtml(group.label)}</span>
+            <span class="install-dir-count">${escapeHtml(countText)}</span>
+          </div>
+          <div class="install-dir-path" title="${escapeHtml(group.dir)}">${formatBreakablePath(
+            shownDir
+          )}</div>
+        </div>
+        ${listHtml}
+      </div>`;
+    })
+    .join('');
+
+  const confirmLabel =
+    busy === 'applying'
+      ? '正在写入并启用…'
+      : totalFiles === 0
+        ? '确认启用 Refra'
+        : plan.files.every((f) => f.action === 'update')
+          ? '确认更新并启用'
+          : '确认安装并启用';
+
+  const footerCaption = hasConflicts
+    ? '处理冲突并重新预览后方可确认。'
+    : expired
+      ? '旧计划不可复用，重新预览后方可确认。'
+      : busy === 'applying'
+        ? '正在写入已核对的文件，请勿重复操作。'
+        : '启用后持久生效，可随时在「设置与诊断」移除。';
+
+  return `<section class="install-sheet" id="integration-install-plan" aria-label="确认安装计划">
+    <article class="install-doc">
+      <header class="install-header">
+        <div class="install-header-top">
+          <h2 class="install-title">${renderIcon('shield')}<span>确认安装计划</span></h2>
+          ${statusPillHtml}
+        </div>
+        <p class="install-lead">${escapeHtml(leadSentence)}</p>
+        <div class="install-meta-line">
+          <span>范围：${escapeHtml(describeScopeShort(plan.scope))}</span>
+          ${
+            expiryMeta
+              ? `<span class="install-meta-sep">·</span><span>${escapeHtml(expiryMeta)}</span>`
+              : ''
+          }
+        </div>
+      </header>
+
+      ${conflictBlockHtml}
+
+      <section class="install-section" aria-label="写入范围与文件清单">
+        <div class="install-section-head">
+          <div class="install-section-title-group">
+            <h3 class="install-section-title">写入范围</h3>
+            <span class="install-section-count">${escapeHtml(sectionSummary)}</span>
+          </div>
+          ${
+            homePrefix
+              ? `<button type="button" class="install-path-toggle" data-action="integration-toggle-full-paths" aria-pressed="${String(
+                  showFullPaths
+                )}">${showFullPaths ? '简写 ~ 路径' : '显示完整路径'}</button>`
+              : ''
+          }
+        </div>
+        <div class="install-dir-groups">${groupsHtml}</div>
+      </section>
+
+      <details class="install-details" data-fold-id="integration-plan-details">
+        <summary>${renderIcon('chevron', 'install-details-chevron')}<span>完整路径与运行资源</span></summary>
+        <div class="install-details-body">
+          <div class="install-detail-group">
+            <span class="install-detail-label">涉及用户级目录（${plan.directories.length}）</span>
+            <ul class="install-detail-list">
+              ${plan.directories
+                .map(
+                  (d) =>
+                    `<li title="${escapeHtml(d)}">${formatBreakablePath(d)}</li>`
+                )
+                .join('')}
+            </ul>
+          </div>
+          <div class="install-detail-group">
+            <span class="install-detail-label">待写入完整路径（${plan.files.length}）</span>
+            ${
+              plan.files.length === 0
+                ? `<p class="install-policy-note">本次计划无文件写入变更。</p>`
+                : `<ul class="install-detail-list">${plan.files
+                    .map(
+                      (f) =>
+                        `<li title="${escapeHtml(f.path)}">[${
+                          f.action === 'create' ? '新增' : '更新'
+                        }] ${formatBreakablePath(f.path)}</li>`
+                    )
+                    .join('')}</ul>`
+            }
+          </div>
+          <div class="install-detail-group">
+            <span class="install-detail-label">本机运行资源</span>
+            <ul class="install-detail-list">
+              <li class="install-detail-kv"><span class="install-detail-k">Node 运行时</span><span>${formatBreakablePath(
+                plan.resources.node
+              )}</span></li>
+              <li class="install-detail-kv"><span class="install-detail-k">Orca CLI</span><span>${formatBreakablePath(
+                plan.resources.cli
+              )}</span></li>
+              <li class="install-detail-kv"><span class="install-detail-k">宿主命令入口</span><span>${formatBreakablePath(
+                plan.resources.client
+              )}</span></li>
+              <li class="install-detail-kv"><span class="install-detail-k">技能启动器</span><span>${formatBreakablePath(
+                plan.resources.launcher
+              )}</span></li>
+            </ul>
+          </div>
+          <p class="install-policy-note">说明：本页仅授权写入上述用户级目录，不会改动业务项目，也不会自动建会或调用模型成员。卸载插件不会自动清理用户目录，可随时在「设置与诊断」的高级区移除受管文件。</p>
+        </div>
+      </details>
+    </article>
+
+    <div class="install-footer">
+      <p class="install-footer-caption">${escapeHtml(footerCaption)}</p>
+      <div class="install-footer-actions" role="group" aria-label="安装计划操作">
+        <button type="button" class="orca-btn orca-btn-ghost install-action-btn install-action-cancel" data-action="integration-cancel-plan" ${
+          isBusy ? 'disabled' : ''
+        }>取消</button>
+        <button type="button" class="orca-btn orca-btn-outline install-action-btn install-action-replan" data-action="integration-plan-install" ${
+          isBusy ? 'disabled' : ''
+        }>
+          ${renderIcon('refresh')}<span>${busy === 'planning_install' ? '重新预览中…' : '重新预览'}</span>
+        </button>
+        <button type="button" class="orca-btn orca-btn-solid install-action-btn install-action-primary" id="integration-confirm-install-btn" data-action="integration-apply-install" ${
+          confirmDisabled ? 'disabled' : ''
+        }>
+          ${
+            busy === 'applying' ? renderIcon('loader', 'icon-spin') : renderIcon('check')
+          }<span>${escapeHtml(confirmLabel)}</span>
+        </button>
       </div>
-      <div class="integration-meta-row">
-        <span class="integration-meta-label">权限与边界</span>
-        <span class="integration-meta-value">仅在以下 2 个用户级目录写入插件通信与共享技能元数据；不修改业务项目，不自动建会或调用模型成员。</span>
-      </div>
-      ${
-        expiryText
-          ? `<div class="integration-meta-row">
-              <span class="integration-meta-label">计划有效期</span>
-              <span class="integration-meta-value">至 ${escapeHtml(expiryText)}（过期或文件变化须重新预览）</span>
-            </div>`
-          : ''
-      }
-    </div>
-
-    ${expiredCalloutHtml}
-    ${renderConflictsBlock(plan.conflicts)}
-
-    <div class="integration-block">
-      <div class="integration-block-label">涉及用户级目录（${plan.directories.length}）</div>
-      ${renderPathList(plan.directories, '无目标目录。')}
-    </div>
-
-    <div class="integration-block">
-      <div class="integration-block-label">待写入文件清单（${plan.files.length}）</div>
-      ${renderPlannedFilesList(plan.files)}
-    </div>
-
-    <p class="integration-footnote">启用后将持久生效，后续开会无需重复安装；可随时在“设置与诊断”的高级区移除（卸载插件不会自动清理用户目录）。</p>
-
-    <div class="integration-actions">
-      <button type="button" class="orca-btn orca-btn-solid" id="integration-confirm-install-btn" data-action="integration-apply-install" ${
-        confirmDisabled ? 'disabled' : ''
-      }>
-        ${renderIcon('check')}<span>${busy === 'applying' ? '安装启用中…' : '确认安装并启用'}</span>
-      </button>
-      <button type="button" class="orca-btn orca-btn-outline" data-action="integration-plan-install" ${
-        isBusy ? 'disabled' : ''
-      }>
-        ${renderIcon('refresh')}<span>${busy === 'planning_install' ? '重新预览中…' : '重新预览'}</span>
-      </button>
-      <button type="button" class="orca-btn orca-btn-ghost" data-action="integration-cancel-plan" ${
-        isBusy ? 'disabled' : ''
-      }>取消</button>
     </div>
   </section>`;
 }
@@ -626,11 +921,13 @@ export function renderIntegrationOnboardingView(
     : '';
 
   if (plan) {
-    return `<div class="plugin-state-view integration-view">
-      ${removalReceiptHtml}
-      ${errorHtml}
-      ${renderInstallPlanCard(plan, integration.busy, expired)}
-      ${draftNoteHtml}
+    const bannersHtml =
+      removalReceiptHtml || errorHtml || draftNoteHtml
+        ? `<div class="install-plan-banners">${removalReceiptHtml}${errorHtml}${draftNoteHtml}</div>`
+        : '';
+    return `<div class="install-plan-host">
+      ${bannersHtml}
+      ${renderInstallPlanCard(plan, integration.busy, expired, integration.showFullPaths)}
     </div>`;
   }
 

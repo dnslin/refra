@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ConfigurationSnapshot, HostReceipt, PanelSnapshot, PluginResult, ProposalWork, StatementQuery, StatementsQuery } from '../shared/plugin-contract.ts'
+import type { DecisionPackageResult } from '../shared/plugin-contract.ts'
 import type { FollowupCapability, FollowupListQuery, FollowupReadQuery, FollowupSubmit, FollowupTarget, MeetingHistoryListQuery, PluginFailureCode } from '../shared/plugin-contract.ts'
 import type { HostIdentity, OrcaQuery } from './host-identity.ts'
 import { hasRun, repositorySelector, verifyHost, verifyLocalHost, verifyRecoveryCaller, verifyRecoveryClosure } from './host-identity.ts'
@@ -18,6 +19,7 @@ import type { ReminderBridge } from './reminder-bridge.ts'
 import { validQuestion } from './followups.ts'
 import { applicationDirectories } from './application-runtime.ts'
 import type { ApplicationRuntime } from './application-runtime.ts'
+import { collectDecisionPackage } from './decision-package.ts'
 
 export type KnownWorkspace = { id: string; projectId?: string | null; hostId: string | null; path: string }
 export type KnownProject = { id: string; hostId: string | null; path: string; kind: 'git' | 'folder' }
@@ -110,6 +112,19 @@ export function createHostService(options: ServiceOptions) {
       const meeting = store.meeting(meetingId, roundId)
       return meeting ? success(store.visible(meeting)) : failure('meeting_not_found', '找不到此会议。')
     } finally { store.close() }
+  }
+  async function readDecisionPackage(scope: ProjectScope, meetingId: string): Promise<PluginResult<DecisionPackageResult>> {
+    if (!options.sqlite) return failure('sqlite_unavailable', '当前 Orca Worker 无法读取 SQLite。')
+    let store: MeetingStore | null = null
+    try {
+      store = await openStore(scope)
+      if (!store) return failure('meeting_not_found', `找不到会议 ${meetingId}。`)
+      return collectDecisionPackage(store, meetingId)
+    } catch (error) {
+      options.report(`读取会议 ${meetingId} 的完整决策包失败`, error)
+      const detail = error instanceof Error ? error.message : String(error)
+      return failure('storage_unavailable', `读取会议 ${meetingId} 的完整决策包失败：${detail}`)
+    } finally { store?.close() }
   }
   async function listHistory(scope: ProjectScope, { before }: MeetingHistoryListQuery) {
     if (!options.sqlite) return failure('sqlite_unavailable', '当前 Orca Worker 无法读取 SQLite。')
@@ -381,6 +396,6 @@ export function createHostService(options: ServiceOptions) {
     }
   }
 
-  return { view, history, listHistory, statements, statement, consume,
+  return { view, history, listHistory, readDecisionPackage, statements, statement, consume,
     listFollowups, readFollowup, followupCapability, submitFollowup, notifyFollowups }
 }

@@ -4,7 +4,7 @@ import test, { after } from 'node:test'
 import type { JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import activate, { deactivate } from '../src/plugin/worker.ts'
 import { contractVersion, pluginRequests } from '../src/shared/plugin-contract.ts'
-import type { ConfigurationSnapshot, PluginResult, PreparationConfiguration, ProjectIdentity } from '../src/shared/plugin-contract.ts'
+import type { ConfigurationSnapshot, DecisionPackageResult, PluginResult, PreparationConfiguration, ProjectIdentity } from '../src/shared/plugin-contract.ts'
 import type { IntegrationPlanView } from '../src/shared/integration-contract.ts'
 import type { IntegrationState } from '../src/plugin/worker-integration.ts'
 import { workerInstallation } from './fixtures/worker-installation.ts'
@@ -404,6 +404,10 @@ test('Worker consumes the complete application lifecycle and protects active mee
     const { meetingId, inputVersion } = created
     assert.equal(created.binding, 'bound')
     assert.equal(created.budget?.callLimit, 5)
+    const unclosed = await host.request(pluginRequests.readDecisionPackage, { meetingId }) as PluginResult<DecisionPackageResult>
+    assert.ok(!unclosed.ok && unclosed.error.code === 'meeting_not_closed')
+    const invalid = await host.request(pluginRequests.readDecisionPackage, { meetingId: '' }) as PluginResult<DecisionPackageResult>
+    assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
     const panel = value(await host.request(pluginRequests.readPanel) as PluginResult<PanelSnapshot>)
     assert.equal(panel.state, 'meeting')
     assert.equal(panel.project.projectId, first.projectId)
@@ -517,6 +521,21 @@ test('Worker consumes the complete application lifecycle and protects active mee
     assert.equal(history.items[0].meetingId, meetingId)
     const archived = value(await host.request(pluginRequests.readMeeting, { meetingId }) as PluginResult<{hostSummary:string}>)
     assert.equal(archived.hostSummary, 'fixture收口结论')
+    const configBeforePackage = structuredClone([...host.data])
+    const terminalsBeforePackage = host.created.length
+    const complete = value(await host.request(pluginRequests.readDecisionPackage, { meetingId }) as PluginResult<DecisionPackageResult>)
+    assert.equal(complete.package.meeting.hostSummary, 'fixture收口结论')
+    assert.equal(complete.package.meeting.conclusion?.outcome, 'consensus')
+    assert.equal(complete.package.rounds[0].round.candidate.text, '版本化候选')
+    assert.deepEqual(complete.package.statements.filter(item => item.kind === 'proposal').map(item => item.statementId), proposalIds)
+    assert.equal(complete.package.statements.length, 5)
+    assert.equal(complete.package.followups[0].question, question.question)
+    assert.equal(complete.package.followups[0].candidate, undefined)
+    assert.ok(complete.markdown.includes('fixture收口结论') && complete.markdown.includes('只追问第二席位'))
+    assert.deepEqual([...host.data], configBeforePackage)
+    assert.equal(host.created.length, terminalsBeforePackage)
+    const missingPackage = await host.request(pluginRequests.readDecisionPackage, { meetingId: 'absent-meeting' }) as PluginResult<DecisionPackageResult>
+    assert.ok(!missingPackage.ok && missingPackage.error.code === 'meeting_not_found')
     assert.ok(host.posts.some(post => post.event === 'refra.panel.changed' && post.payload && typeof post.payload === 'object'
       && 'projectId' in post.payload && post.payload.projectId === first.projectId))
     const removal = await host.request('refra.integration.plan', { operation: 'remove' }) as IntegrationPlanView

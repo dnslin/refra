@@ -155,6 +155,8 @@ export function renderSafeMarkdown(raw: string): string {
   const lines = normalized.split('\n');
   const parts: string[] = [];
   let inCode = false;
+  let codeFenceLen = 0;
+  let codeLang = '';
   let codeLines: string[] = [];
   let listTag: 'ul' | 'ol' | null = null;
   let paragraphLines: string[] = [];
@@ -171,23 +173,38 @@ export function renderSafeMarkdown(raw: string): string {
     listTag = null;
   };
 
+  const flushCodeBlock = (): void => {
+    const langBar = codeLang
+      ? `<div class="md-code-lang">${escapeHtml(codeLang)}</div>`
+      : '';
+    parts.push(
+      `<div class="md-code-block">${langBar}<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre></div>`
+    );
+    inCode = false;
+    codeFenceLen = 0;
+    codeLang = '';
+    codeLines = [];
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed.startsWith('```')) {
-      flushParagraph();
-      closeList();
-      if (!inCode) {
+    if (!inCode) {
+      const openFence = /^(`{3,})\s*([a-zA-Z0-9_+-]*)\s*$/.exec(trimmed);
+      if (openFence && openFence[1]) {
+        flushParagraph();
+        closeList();
         inCode = true;
+        codeFenceLen = openFence[1].length;
+        codeLang = openFence[2] ?? '';
         codeLines = [];
-      } else {
-        parts.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
-        inCode = false;
-        codeLines = [];
+        continue;
       }
-      continue;
-    }
-
-    if (inCode) {
+    } else {
+      const closeFence = /^(`{3,})\s*$/.exec(trimmed);
+      if (closeFence && closeFence[1] && closeFence[1].length >= codeFenceLen) {
+        flushCodeBlock();
+        continue;
+      }
       codeLines.push(line);
       continue;
     }
@@ -245,7 +262,7 @@ export function renderSafeMarkdown(raw: string): string {
   flushParagraph();
   closeList();
   if (inCode) {
-    parts.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+    flushCodeBlock();
   }
 
   return parts.join('');

@@ -32,6 +32,12 @@ export class Discussions {
     this.exists = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discussion_rounds'").get()
   }
 
+  list(meetingId: string): SavedDiscussion[] {
+    if (!this.exists) return []
+    return this.#db.prepare('SELECT plan FROM discussion_rounds WHERE meeting_id=? ORDER BY number ASC').all(meetingId)
+      .map(row => JSON.parse(String(row.plan)) as SavedDiscussion)
+  }
+
   latest(meetingId: string): SavedDiscussion | undefined {
     if (!this.exists) return
     const row = this.#db.prepare('SELECT plan FROM discussion_rounds WHERE meeting_id=? ORDER BY number DESC LIMIT 1').get(meetingId)

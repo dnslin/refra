@@ -4,6 +4,7 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { contractVersion, panelChanged, pluginRequests } from '../shared/plugin-contract.ts'
 import type { AvailableAgents, ConfigurationSaved, ConfigurationSnapshot, FieldError, FollowupSubmit, FollowupTarget, MeetingHistoryListQuery, PanelProject, PanelSnapshot, PluginFailureCode, PluginResult, ProjectIdentity } from '../shared/plugin-contract.ts'
 import type { FollowupCapability, FollowupDetail, FollowupList, FollowupSubmitted, MeetingHistory, StatementPage, StatementsWindow } from '../shared/plugin-contract.ts'
+import type { DecisionPackageResult } from '../shared/plugin-contract.ts'
 import { readAgentCatalog } from './agent-catalog.ts'
 import { identity, parseConfiguration, record, validRevision } from './configuration.ts'
 import type { OrcaQuery } from './host-identity.ts'
@@ -125,10 +126,12 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
   function meetingQuery(input: unknown, kind: 'statement'): Promise<PluginResult<StatementPage>>
   function meetingQuery(input: unknown, kind: 'followups'): Promise<PluginResult<FollowupList>>
   function meetingQuery(input: unknown, kind: 'followup'): Promise<PluginResult<FollowupDetail>>
-  function meetingQuery(input: unknown, kind: 'history' | 'statements' | 'statement' | 'followups' | 'followup') {
+  function meetingQuery(input: unknown, kind: 'decision-package'): Promise<PluginResult<DecisionPackageResult>>
+  function meetingQuery(input: unknown, kind: 'history' | 'statements' | 'statement' | 'followups' | 'followup' | 'decision-package') {
     const args = record(input)
     if (!args || !validId(args.meetingId)) return Promise.resolve(fail('invalid_input', '缺少有效会议标识。'))
     const meetingId = args.meetingId
+    if (kind === 'decision-package') return withScope((channel, scope) => channel.readDecisionPackage(scope, meetingId))
     if (kind === 'history') {
       if (args.roundId !== undefined && !validId(args.roundId)) return Promise.resolve(fail('invalid_input', '讨论轮次无效。'))
       return withScope((channel, scope) => channel.history(scope, meetingId, args.roundId as string | undefined))
@@ -279,6 +282,7 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
     orca.panels.handle(pluginRequests.listStatements, input => serial(() => meetingQuery(input, 'statements'))),
     orca.panels.handle(pluginRequests.readStatement, input => serial(() => meetingQuery(input, 'statement'))),
     orca.panels.handle(pluginRequests.readMeeting, input => serial(() => meetingQuery(input, 'history'))),
+    orca.panels.handle(pluginRequests.readDecisionPackage, input => serial(() => meetingQuery(input, 'decision-package'))),
     orca.panels.handle(pluginRequests.listHistory, input => serial(() => historyQuery(input))),
     orca.panels.handle(pluginRequests.listFollowups, input => serial(() => meetingQuery(input, 'followups'))),
     orca.panels.handle(pluginRequests.readFollowup, input => serial(() => meetingQuery(input, 'followup'))),
