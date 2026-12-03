@@ -55,6 +55,7 @@ function syncInitialTheme(hasHost: boolean): void {
   }
 }
 
+const RAW_SELECTED_TOAST_TEXT = '已全选，请按 ⌘C / Ctrl+C 复制';
 let toastTimer: number | undefined;
 
 function showToast(message: string): void {
@@ -63,6 +64,17 @@ function showToast(message: string): void {
   el.classList.add('visible');
   if (toastTimer !== undefined) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => el.classList.remove('visible'), 3200);
+}
+
+function dismissRawSelectedToast(): void {
+  const el = document.getElementById('toast');
+  if (el instanceof HTMLElement && el.textContent === RAW_SELECTED_TOAST_TEXT) {
+    el.classList.remove('visible');
+    if (toastTimer !== undefined) {
+      window.clearTimeout(toastTimer);
+      toastTimer = undefined;
+    }
+  }
 }
 
 function isSeatEditableField(value: string | undefined): value is SeatEditableField {
@@ -132,6 +144,7 @@ function mountPluginPanel(): void {
   let hoveredBusSeatId: string | null = null;
   let prevReaderOpen = false;
   let prevPackageOpen = false;
+  let prevRawSelected = false;
   let savedHistoryScrollTop: number | null = null;
   let pkgLocateFlashTimer: number | undefined;
   let lastAutoScrollKey = '';
@@ -258,6 +271,10 @@ function mountPluginPanel(): void {
     } else {
       panelBody.scrollTop = prevScroll;
     }
+    if (prevRawSelected && !state.decisionPackageRawSelected) {
+      dismissRawSelectedToast();
+    }
+    prevRawSelected = state.decisionPackageRawSelected;
     prevPackageOpen = packageNowOpen;
     prevReaderOpen = readerNowOpen;
 
@@ -459,7 +476,7 @@ function mountPluginPanel(): void {
         if (ta instanceof HTMLTextAreaElement) {
           selectDecisionPackageRawElement(ta);
           ta.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          showToast('已全选，请按 ⌘C / Ctrl+C 复制');
+          showToast(RAW_SELECTED_TOAST_TEXT);
         }
         break;
       }

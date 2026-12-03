@@ -49,23 +49,66 @@ function hasSeatFieldErrors(fields: readonly FieldError[] | undefined, idx: numb
   return false;
 }
 
-/** Refresh display branches without detaching the two forms or their surviving controls. */
+/** Refresh display branches without detaching forms or matching raw package controls. */
 export function updatePanelEditingRegion(
   current: Element,
   next: Element,
   state: Readonly<PluginPanelState>,
   previousScope?: string
 ): string {
-  const scope = JSON.stringify([
-    state.configProject?.hostId,
-    state.configProject?.projectId,
-    state.configProject?.workspaceId,
-    state.viewMode,
-    state.panel?.state === 'meeting' ? state.panel.meetingId : null,
-    ...(current.id === 'composer-slot' ? [state.followupDraft?.scope, state.followupDraft?.requestId] : [])
-  ]);
+  const isDecisionPackageRaw =
+    current.id !== 'composer-slot' &&
+    state.viewMode === 'history' &&
+    state.decisionPackageOpen &&
+    state.decisionPackageStatus === 'ready' &&
+    state.decisionPackageResult !== null &&
+    (state.decisionPackageViewMode === 'raw-md' || state.decisionPackageViewMode === 'raw-json');
+
+  const scope = isDecisionPackageRaw
+    ? JSON.stringify([
+        'decision-package-raw',
+        state.configProject?.hostId,
+        state.configProject?.projectId,
+        state.configProject?.workspaceId,
+        state.selectedHistoryMeetingId,
+        state.decisionPackageMeetingId,
+        state.decisionPackageResult!.package.meeting.meetingId,
+        state.decisionPackageResult!.package.readAt,
+        state.decisionPackageViewMode
+      ])
+    : JSON.stringify([
+        state.configProject?.hostId,
+        state.configProject?.projectId,
+        state.configProject?.workspaceId,
+        state.viewMode,
+        state.panel?.state === 'meeting' ? state.panel.meetingId : null,
+        ...(current.id === 'composer-slot' ? [state.followupDraft?.scope, state.followupDraft?.requestId] : [])
+      ]);
   const retained = new Map<Node, Element>([[next, current]]);
+  const keepPath = (oldElement: Element, newElement: Element): void => {
+    let oldPart: Element | null = oldElement;
+    let newPart: Element | null = newElement;
+    while (oldPart && newPart && oldPart !== current && newPart !== next) {
+      if (oldPart.tagName !== newPart.tagName) break;
+      retained.set(newPart, oldPart);
+      oldPart = oldPart.parentElement;
+      newPart = newPart.parentElement;
+    }
+  };
   if (previousScope === scope) {
+    if (isDecisionPackageRaw) {
+      const currentRaw = current.querySelector('#pkg-raw-textarea');
+      const nextRaw = next.querySelector('#pkg-raw-textarea');
+      if (
+        currentRaw &&
+        nextRaw &&
+        currentRaw.tagName === 'TEXTAREA' &&
+        nextRaw.tagName === 'TEXTAREA' &&
+        (currentRaw as HTMLTextAreaElement).value === (nextRaw as HTMLTextAreaElement).value
+      ) {
+        keepPath(currentRaw, nextRaw);
+      }
+    }
     for (const nextForm of next.querySelectorAll('#config-form, #followup-form')) {
       const currentForm = current.querySelector(`#${nextForm.id}`);
       if (!currentForm) continue;
@@ -78,16 +121,6 @@ export function updatePanelEditingRegion(
       const controls = new Map(
         Array.from(currentForm.querySelectorAll('input, textarea, select'), (control) => [controlKey(control), control])
       );
-      const keepPath = (oldElement: Element, newElement: Element): void => {
-        let oldPart: Element | null = oldElement;
-        let newPart: Element | null = newElement;
-        while (oldPart && newPart && oldPart !== current && newPart !== next) {
-          if (oldPart.tagName !== newPart.tagName) break;
-          retained.set(newPart, oldPart);
-          oldPart = oldPart.parentElement;
-          newPart = newPart.parentElement;
-        }
-      };
       keepPath(currentForm, nextForm);
       for (const nextControl of nextForm.querySelectorAll('input, textarea, select')) {
         const oldControl = controls.get(controlKey(nextControl));

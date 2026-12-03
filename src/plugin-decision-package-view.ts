@@ -99,11 +99,15 @@ function resolveAgentLabel(
   availableAgents: readonly AvailableAgent[],
   agentId: string
 ): string {
-  return availableAgents.find((item) => item.id === agentId)?.name ?? agentId;
+  const catalogName = availableAgents.find((item) => item.id === agentId)?.name.trim();
+  if (catalogName) return catalogName;
+  const trimmedId = agentId.trim();
+  return trimmedId || '未命名席位';
 }
 
 /**
- * 席位展示名（含重名自动按序追加 #1/#2 消歧，绝不回退显示裸 seatId）。
+ * 席位展示名（含重名自动按序追加 #1/#2 消歧；生成名同时避开全部原始展示名与已分配名，
+ * 按配置席位顺序稳定生成，绝不回退显示裸 seatId）。
  */
 function buildSeatDisplayMap(
   pkg: DecisionPackage,
@@ -111,23 +115,32 @@ function buildSeatDisplayMap(
 ): Map<string, SeatDisplayInfo> {
   const seats = pkg.meeting.configuration.seats;
   const baseCounts = new Map<string, number>();
+  const reservedNames = new Set<string>();
   const baseNames = seats.map((seat) => {
     const agentLabel = resolveAgentLabel(availableAgents, seat.agent);
     const baseName = seat.displayName.trim() || agentLabel;
     baseCounts.set(baseName, (baseCounts.get(baseName) ?? 0) + 1);
+    reservedNames.add(baseName);
     return { seat, agentLabel, baseName };
   });
 
-  const seenCounts = new Map<string, number>();
+  const nextIndexByBase = new Map<string, number>();
+  const assignedNames = new Set<string>();
   const map = new Map<string, SeatDisplayInfo>();
   for (const entry of baseNames) {
     const total = baseCounts.get(entry.baseName) ?? 1;
     let displayName = entry.baseName;
     if (total > 1) {
-      const next = (seenCounts.get(entry.baseName) ?? 0) + 1;
-      seenCounts.set(entry.baseName, next);
-      displayName = `${entry.baseName} #${next}`;
+      let seq = (nextIndexByBase.get(entry.baseName) ?? 0) + 1;
+      let candidate = `${entry.baseName} #${seq}`;
+      while (reservedNames.has(candidate) || assignedNames.has(candidate)) {
+        seq += 1;
+        candidate = `${entry.baseName} #${seq}`;
+      }
+      nextIndexByBase.set(entry.baseName, seq);
+      displayName = candidate;
     }
+    assignedNames.add(displayName);
     map.set(entry.seat.seatId, {
       name: displayName,
       agentId: entry.seat.agent,

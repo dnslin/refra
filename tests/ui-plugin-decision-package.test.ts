@@ -24,7 +24,10 @@ import {
   renderDecisionPackageView,
   selectDecisionPackageRawElement
 } from '../src/plugin-decision-package-view.ts';
-import { renderSafeMarkdown } from '../src/plugin-statement-reader.ts';
+import {
+  renderSafeMarkdown,
+  renderStatementReaderView
+} from '../src/plugin-statement-reader.ts';
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -1195,5 +1198,526 @@ describe('Refra closed-meeting complete decision package UI', () => {
       htmlMixed.includes('<span class="pkg-entry-badges"><span class="candidate-rev-tag">终版候选</span><span class="stance-pill is-muted">已停止 · 无结论</span></span>'),
       true
     );
+  });
+
+  it('R2: parses legal Markdown fences (c#, info string with title, omitted lang, nested shorter fence) safely in both statement reader and decision package', () => {
+    const sampleMd = [
+      '前导说明',
+      '',
+      '```c#',
+      'var count = 1; // <script>alert("code")</script>',
+      '```',
+      '',
+      '### 后续小节',
+      '紧跟在 c# 代码块后的解释段落。',
+      '',
+      '```typescript title=sample.ts',
+      'export const answer: number = 42;',
+      '```',
+      '',
+      '附加标题围栏后的正文说明。',
+      '',
+      '```',
+      'plain omitted language block',
+      '```',
+      '',
+      '````markdown title=nested.md',
+      '内层示例：',
+      '```c#',
+      'Console.WriteLine("inner");',
+      '```',
+      '````',
+      '',
+      '嵌套围栏结束后的段落。',
+      '',
+      '```<img src=x onerror=alert(1)>',
+      '<script>window.pwned = true;</script>',
+      '```',
+      '',
+      '恶意标签段落 <script>alert("body")</script>'
+    ].join('\n');
+
+    const html = renderSafeMarkdown(sampleMd);
+
+    // c# fence opens and closes cleanly, never swallowing following heading or paragraph
+    assert.equal(
+      html.includes(
+        '<div class="md-code-block"><div class="md-code-lang">c#</div><pre><code>var count = 1; // &lt;script&gt;alert(&quot;code&quot;)&lt;/script&gt;</code></pre></div>'
+      ),
+      true
+    );
+    assert.equal(html.includes('<h3>后续小节</h3>'), true);
+    assert.equal(html.includes('<p>紧跟在 c# 代码块后的解释段落。</p>'), true);
+
+    // typescript title=sample.ts extracts language token and closes cleanly
+    assert.equal(
+      html.includes(
+        '<div class="md-code-block"><div class="md-code-lang">typescript</div><pre><code>export const answer: number = 42;</code></pre></div>'
+      ),
+      true
+    );
+    assert.equal(html.includes('<p>附加标题围栏后的正文说明。</p>'), true);
+
+    // omitted language renders without md-code-lang bar
+    assert.equal(
+      html.includes('<div class="md-code-block"><pre><code>plain omitted language block</code></pre></div>'),
+      true
+    );
+
+    // 4-backtick outer fence preserves inner 3-backtick fence literally and closes cleanly
+    assert.equal(html.includes('<div class="md-code-lang">markdown</div>'), true);
+    assert.equal(html.includes('```c#\nConsole.WriteLine(&quot;inner&quot;);\n```'), true);
+    assert.equal(html.includes('<p>嵌套围栏结束后的段落。</p>'), true);
+
+    // malicious HTML in info string, code body, and prose is fully escaped
+    assert.equal(html.includes('<script>'), false);
+    assert.equal(html.includes('<img'), false);
+    assert.equal(html.includes('&lt;img'), true);
+    assert.equal(html.includes('&lt;script&gt;alert(&quot;body&quot;)&lt;/script&gt;'), true);
+
+    // Verify shared behavior in ordinary statement reader view
+    const readerHtml = renderStatementReaderView({
+      statementId: 'stmt-r2',
+      seatId: 'seat-dup-1',
+      agentId: 'claude',
+      agentLabel: 'Claude',
+      authorName: '架构评审',
+      role: '后端架构',
+      kind: 'proposal',
+      roundLabel: '首轮独立提案',
+      preview: '',
+      loadedText: sampleMd,
+      nextOffset: null,
+      loadingFullText: false,
+      textLoadError: null,
+      canAskFollowup: false,
+      targetedForFollowup: false,
+      followupDisabledNote: null,
+      pagerIndex: 0,
+      pagerTotal: 1,
+      prevStatementId: null,
+      nextStatementId: null
+    });
+    assert.equal(readerHtml.includes('<div class="md-code-lang">c#</div>'), true);
+    assert.equal(readerHtml.includes('<p>紧跟在 c# 代码块后的解释段落。</p>'), true);
+    assert.equal(readerHtml.includes('<p>附加标题围栏后的正文说明。</p>'), true);
+    assert.equal(readerHtml.includes('<script>'), false);
+
+    // Verify shared behavior in decision package view
+    const pkgWithFences: DecisionPackage = {
+      ...PACKAGE_A,
+      statements: [
+        {
+          statementId: 'stmt-p-r2',
+          seatId: 'seat-dup-1',
+          inputVersion: 1,
+          kind: 'proposal',
+          text: sampleMd
+        }
+      ],
+      rounds: [],
+      followups: []
+    };
+    const pkgHtml = renderDecisionPackageView({
+      status: 'ready',
+      result: { package: pkgWithFences, markdown: sampleMd },
+      jsonText: '{}',
+      error: null,
+      viewMode: 'read',
+      tocOpen: false,
+      availableAgents: CATALOG
+    });
+    assert.equal(pkgHtml.includes('<div class="md-code-lang">c#</div>'), true);
+    assert.equal(pkgHtml.includes('<h3>后续小节</h3>'), true);
+    assert.equal(pkgHtml.includes('<p>附加标题围栏后的正文说明。</p>'), true);
+    assert.equal(pkgHtml.includes('<script>'), false);
+  });
+
+  it('R3: explicit reload refreshes open package and invalidates closed cache without re-reading on mode toggles or panelChanged', async () => {
+    let pkgReads = 0;
+    let snapshot = 1;
+    const buildPkgResult = (snap: number): DecisionPackageResult => {
+      const reminder = snap === 1 ? 'pending' : snap === 2 ? 'sent' : 'failed';
+      const readAt = snap * 1000;
+      const pkg: DecisionPackage = {
+        ...PACKAGE_A,
+        readAt,
+        followups: PACKAGE_A.followups.map((f, idx) =>
+          idx === 1 ? { ...f, reminder } : f
+        )
+      };
+      return {
+        package: pkg,
+        markdown: `# Refra 决策包 snapshot=${snap} readAt=${readAt} reminder=${reminder}\n`
+      };
+    };
+
+    const env = createTestBridge({
+      readDecisionPackage: (meetingId) => {
+        pkgReads += 1;
+        if (meetingId === CLOSED_MEETING_A.meetingId) {
+          return { contractVersion, ok: true, value: buildPkgResult(snapshot) };
+        }
+        return { contractVersion, ok: true, value: RESULT_ZERO };
+      }
+    });
+
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    await controller.openDecisionPackage();
+    assert.equal(pkgReads, 1);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 1000);
+    assert.equal(controller.getState().decisionPackageResult?.package.followups[1]?.reminder, 'pending');
+
+    // Switch to raw-md and raw-json: MUST reuse cache (no extra read)
+    controller.setDecisionPackageViewMode('raw-md');
+    assert.equal(controller.getState().decisionPackageResult?.markdown.includes('reminder=pending'), true);
+    controller.setDecisionPackageViewMode('raw-json');
+    assert.equal(controller.getState().decisionPackageJsonText.includes('"reminder": "pending"'), true);
+    assert.equal(pkgReads, 1);
+
+    // Backend reminder changes pending -> sent; background panelChanged MUST NOT auto-refresh package
+    snapshot = 2;
+    await controller.handlePanelChanged({ projectId: PROJECT_A.projectId });
+    assert.equal(pkgReads, 1);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 1000);
+
+    // Explicit global reload while package is OPEN re-reads and updates readAt + Markdown + JSON together
+    await controller.reload();
+    assert.equal(pkgReads, 2);
+    assert.equal(controller.getState().decisionPackageOpen, true);
+    assert.equal(controller.getState().decisionPackageViewMode, 'raw-json');
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 2000);
+    assert.equal(controller.getState().decisionPackageResult?.package.followups[1]?.reminder, 'sent');
+    assert.equal(controller.getState().decisionPackageResult?.markdown.includes('readAt=2000 reminder=sent'), true);
+    assert.equal(controller.getState().decisionPackageJsonText.includes('"readAt": 2000'), true);
+    assert.equal(controller.getState().decisionPackageJsonText.includes('"reminder": "sent"'), true);
+
+    // Mode toggle after refresh does NOT trigger extra reads
+    controller.setDecisionPackageViewMode('raw-md');
+    controller.setDecisionPackageViewMode('read');
+    assert.equal(pkgReads, 2);
+
+    // Closing and reopening WITHOUT explicit refresh respects valid cache
+    snapshot = 3;
+    controller.closeDecisionPackage();
+    await controller.openDecisionPackage();
+    assert.equal(pkgReads, 2);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 2000);
+
+    // Closing, then explicit global reload invalidates unopened cache WITHOUT eager read; reopen fetches snapshot 3
+    controller.closeDecisionPackage();
+    await controller.reload();
+    assert.equal(pkgReads, 2, 'Unopened package cache invalidation should not eagerly read while closed');
+    await controller.openDecisionPackage();
+    assert.equal(pkgReads, 3);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 3000);
+    assert.equal(controller.getState().decisionPackageResult?.markdown.includes('readAt=3000 reminder=failed'), true);
+    assert.equal(controller.getState().decisionPackageJsonText.includes('"reminder": "failed"'), true);
+
+    // Explicit reloadSelectedHistory while closed invalidates cache; while open re-reads immediately
+    snapshot = 4;
+    controller.closeDecisionPackage();
+    await controller.reloadSelectedHistory();
+    assert.equal(pkgReads, 3);
+    await controller.openDecisionPackage();
+    assert.equal(pkgReads, 4);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 4000);
+
+    snapshot = 5;
+    await controller.reloadSelectedHistory();
+    assert.equal(pkgReads, 5);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 5000);
+
+    // Explicit reloadHistoryList while closed also invalidates unopened cache
+    snapshot = 6;
+    controller.closeDecisionPackage();
+    await controller.reloadHistoryList();
+    assert.equal(pkgReads, 5);
+    await controller.openDecisionPackage();
+    assert.equal(pkgReads, 6);
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 6000);
+
+    // Verify real UI reload triggers exist and are wired in index.html & plugin-main.ts
+    const indexHtml = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const pluginMain = readFileSync(new URL('../src/plugin-main.ts', import.meta.url), 'utf8');
+    assert.equal(indexHtml.includes('data-action="reload"'), true);
+    assert.equal(pluginMain.includes("case 'reload':"), true);
+    assert.equal(pluginMain.includes('controller.reload()'), true);
+    assert.equal(pluginMain.includes("case 'reload-selected-history':"), true);
+    assert.equal(pluginMain.includes('controller.reloadSelectedHistory()'), true);
+  });
+
+  it('R3: explicit reload refreshes open package while an active meeting runs, fails closed without stale fallback, and ignores out-of-order/switched responses', async () => {
+    let callIdx = 0;
+    const req2Started = createDeferred<void>();
+    const req2 = createDeferred<unknown>();
+    const req3 = createDeferred<unknown>();
+    const req4 = createDeferred<unknown>();
+
+    const makeSnap = (readAt: number): DecisionPackageResult => ({
+      package: { ...PACKAGE_A, readAt },
+      markdown: `# Snapshot ${readAt}\n`
+    });
+
+    const activePanel: PanelSnapshot = {
+      project: PROJECT_A,
+      revision: 3,
+      state: 'meeting',
+      binding: 'bound',
+      meetingId: 'mtg-active-other',
+      inputVersion: 1,
+      topic: '进行中的无关会议',
+      phase: 'proposals_running',
+      dispatchedCount: 1,
+      answeredCount: 0,
+      budget: null,
+      seatProgress: CONFIG_FULL.seats.map((s) => ({ seatId: s.seatId, status: 'dispatched' as const })),
+      configurationRevision: 1,
+      configuration: CONFIG_FULL
+    };
+
+    const env = createTestBridge({
+      panel: activePanel,
+      readDecisionPackage: (meetingId) => {
+        callIdx += 1;
+        if (callIdx === 1) return { contractVersion, ok: true, value: makeSnap(100) };
+        if (callIdx === 2) {
+          req2Started.resolve();
+          return req2.promise;
+        }
+        if (callIdx === 3) return req3.promise;
+        if (callIdx === 4) return req4.promise;
+        if (meetingId === CLOSED_MEETING_ZERO.meetingId) {
+          return { contractVersion, ok: true, value: RESULT_ZERO };
+        }
+        return {
+          contractVersion,
+          ok: false,
+          error: { code: 'storage_unavailable', message: '刷新读取失败' }
+        };
+      }
+    });
+
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    await controller.toggleHistory();
+    await controller.selectHistoryMeeting(CLOSED_MEETING_A.meetingId);
+    await controller.openDecisionPackage();
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 100);
+
+    // Overlapping explicit refreshes while an active meeting is running:
+    // wait until slowRefresh has sent readDecisionPackage #2, then start fastRefresh (#3) which resolves first
+    const slowRefresh = controller.reload();
+    await req2Started.promise;
+    const fastRefresh = controller.reload();
+    req3.resolve({ contractVersion, ok: true, value: makeSnap(300) });
+    await fastRefresh;
+    assert.equal(controller.getState().decisionPackageStatus, 'ready');
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 300);
+
+    req2.resolve({ contractVersion, ok: true, value: makeSnap(200) });
+    await slowRefresh;
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 300);
+
+    // Switch meeting while refresh is in-flight -> late response MUST NOT cross-contaminate
+    const inFlightRefresh = controller.reloadDecisionPackage();
+    assert.equal(controller.getState().decisionPackageStatus, 'loading');
+    await controller.selectHistoryMeeting(CLOSED_MEETING_ZERO.meetingId);
+    req4.resolve({ contractVersion, ok: true, value: makeSnap(400) });
+    await inFlightRefresh;
+    assert.equal(controller.getState().selectedHistoryMeetingId, CLOSED_MEETING_ZERO.meetingId);
+    assert.equal(controller.getState().decisionPackageOpen, false);
+    assert.equal(controller.getState().decisionPackageResult, null);
+
+    // Explicit refresh failure on an already-open package MUST NOT keep stale package masquerading as new result
+    await controller.selectHistoryMeeting(CLOSED_MEETING_A.meetingId);
+    // Re-open with a valid snapshot first, then fail on explicit reload
+    callIdx = 0; // next call (1) returns readAt=100
+    await controller.openDecisionPackage();
+    assert.equal(controller.getState().decisionPackageStatus, 'ready');
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 100);
+
+    callIdx = 10; // next call fails with storage_unavailable
+    await controller.reload();
+    assert.equal(controller.getState().decisionPackageStatus, 'error');
+    assert.equal(controller.getState().decisionPackageResult, null);
+    assert.equal(controller.getState().decisionPackageJsonText, '');
+    assert.equal(controller.getState().decisionPackageError?.code, 'storage_unavailable');
+  });
+
+  it('R4: generates unique, collision-free, deterministic seat display names across seats, proposals, reviews, followups, and source chips', () => {
+    // 1. Exact reported collision case: "评审", "评审", "评审 #1"
+    const seatsCollision = [
+      { seatId: 'raw-id-alpha', displayName: '评审', agent: 'claude', role: '架构' },
+      { seatId: 'raw-id-beta', displayName: '评审', agent: 'codex', role: '工程' },
+      { seatId: 'raw-id-gamma', displayName: '评审 #1', agent: 'omp', role: '风险' }
+    ];
+    const roundRef = { roundId: 'rnd-r4', candidateId: 'cand-r4', candidateRevision: 1 };
+    const roundObj = {
+      roundId: roundRef.roundId,
+      roundNumber: 1,
+      additionalCallLimit: 3,
+      concurrencyLimit: 1,
+      reservedCount: 3,
+      candidate: {
+        candidateId: roundRef.candidateId,
+        revision: 1,
+        inputVersion: 1,
+        text: '候选方案',
+        sourceStatementIds: ['s-p0', 's-p1', 's-p2']
+      }
+    };
+    const pkgCollision: DecisionPackage = {
+      readAt: 500,
+      meeting: {
+        meetingId: 'mtg-r4-1',
+        closedAt: 400,
+        inputVersion: 1,
+        topic: '席位重名消歧测试',
+        phase: 'consensus',
+        dispatchedCount: 6,
+        answeredCount: 6,
+        budget: null,
+        seatProgress: seatsCollision.map((s) => ({ seatId: s.seatId, status: 'answered' as const })),
+        configurationRevision: 1,
+        configuration: { topic: '席位重名消歧测试', constraints: '', seats: seatsCollision },
+        discussion: roundObj,
+        conclusion: { ...roundRef, inputVersion: 1, outcome: 'consensus', statementIds: ['s-d0', 's-d1', 's-d2'] }
+      },
+      rounds: [
+        {
+          round: roundObj,
+          scopeConfirmation: '全席核对',
+          materialStatementIds: ['s-p0', 's-p1', 's-p2'],
+          phase: 'consensus',
+          conclusion: { ...roundRef, inputVersion: 1, outcome: 'consensus', statementIds: ['s-d0', 's-d1', 's-d2'] },
+          seatProgress: seatsCollision.map((s) => ({ seatId: s.seatId, status: 'answered' as const })),
+          budget: null
+        }
+      ],
+      statements: [
+        { statementId: 's-p0', seatId: 'raw-id-alpha', inputVersion: 1, kind: 'proposal', text: '提案 A' },
+        { statementId: 's-p1', seatId: 'raw-id-beta', inputVersion: 1, kind: 'proposal', text: '提案 B' },
+        { statementId: 's-p2', seatId: 'raw-id-gamma', inputVersion: 1, kind: 'proposal', text: '提案 C' },
+        { statementId: 's-d0', seatId: 'raw-id-alpha', inputVersion: 1, kind: 'discussion', ...roundRef, stance: 'endorse', text: '表态 A' },
+        { statementId: 's-d1', seatId: 'raw-id-beta', inputVersion: 1, kind: 'discussion', ...roundRef, stance: 'endorse', text: '表态 B' },
+        { statementId: 's-d2', seatId: 'raw-id-gamma', inputVersion: 1, kind: 'discussion', ...roundRef, stance: 'endorse', text: '表态 C' }
+      ],
+      followups: [
+        {
+          meetingId: 'mtg-r4-1',
+          inputVersion: 1,
+          referenceStatementId: 's-p0',
+          targetSeatId: 'raw-id-gamma',
+          requestId: 'req-r4',
+          phase: 'cancelled',
+          createdAt: 410,
+          reminder: 'sent',
+          reason: 'meeting_stopped',
+          question: '追问第三席'
+        }
+      ]
+    };
+
+    const renderCollision = () =>
+      renderDecisionPackageView({
+        status: 'ready',
+        result: { package: pkgCollision, markdown: '' },
+        jsonText: '{}',
+        error: null,
+        viewMode: 'read',
+        tocOpen: false,
+        availableAgents: CATALOG
+      });
+
+    const html1 = renderCollision();
+    const html2 = renderCollision();
+    assert.equal(html1, html2, 'Repeated renders must be completely deterministic');
+
+    const seatNames = [...html1.matchAll(/class="pkg-seat-name">([^<]+)<\/span>/g)].map((m) => m[1]);
+    assert.equal(seatNames.length, 3);
+    assert.equal(new Set(seatNames).size, 3, `Seat names must be unique, got: ${JSON.stringify(seatNames)}`);
+    assert.deepEqual(seatNames, ['评审 #2', '评审 #3', '评审 #1']);
+
+    // Same mapping applies consistently to proposals, reviews, followups, and all source chips
+    assert.equal(html1.includes('评审 #2 · 首轮提案'), true);
+    assert.equal(html1.includes('评审 #3 · 首轮提案'), true);
+    assert.equal(html1.includes('评审 #1 · 首轮提案'), true);
+    assert.equal(html1.includes('评审 #2 · 第 1 轮表态'), true);
+    assert.equal(html1.includes('评审 #3 · 第 1 轮表态'), true);
+    assert.equal(html1.includes('评审 #1 · 第 1 轮表态'), true);
+    assert.equal(html1.includes('追问 #1 · 向 评审 #1 提问'), true);
+
+    // Never leaks raw seatId
+    for (const rawId of ['raw-id-alpha', 'raw-id-beta', 'raw-id-gamma']) {
+      assert.equal(html1.includes(rawId), false);
+    }
+
+    // 2. Multi-layer existing numbering + empty displayName fallback + same-agent multiple seats
+    const complexSeats = [
+      { seatId: 's-1', displayName: '评审', agent: 'claude', role: 'A' },
+      { seatId: 's-2', displayName: '评审', agent: 'claude', role: 'B' },
+      { seatId: 's-3', displayName: '评审 #1', agent: 'codex', role: 'C' },
+      { seatId: 's-4', displayName: '评审 #1', agent: 'codex', role: 'D' },
+      { seatId: 's-5', displayName: '评审 #1 #1', agent: 'omp', role: 'E' },
+      { seatId: 's-6', displayName: '评审 #2', agent: 'omp', role: 'F' },
+      { seatId: 's-7', displayName: '   ', agent: 'claude', role: 'G' },
+      { seatId: 's-8', displayName: '', agent: 'claude', role: 'H' },
+      { seatId: 's-9', displayName: 'Claude #1', agent: 'codex', role: 'I' },
+      { seatId: 's-10', displayName: '', agent: 'custom-agent', role: 'J' },
+      { seatId: 's-11', displayName: '', agent: 'custom-agent', role: 'K' }
+    ];
+    const pkgComplex: DecisionPackage = {
+      readAt: 600,
+      meeting: {
+        meetingId: 'mtg-r4-2',
+        closedAt: 550,
+        inputVersion: 1,
+        topic: '多层编号与空名回退测试',
+        phase: 'awaiting_dispatch',
+        dispatchedCount: 0,
+        answeredCount: 0,
+        budget: null,
+        seatProgress: complexSeats.map((s) => ({ seatId: s.seatId, status: 'waiting' as const })),
+        configurationRevision: 1,
+        configuration: { topic: '多层编号与空名回退测试', constraints: '', seats: complexSeats }
+      },
+      rounds: [],
+      statements: [],
+      followups: []
+    };
+    const complexHtml = renderDecisionPackageView({
+      status: 'ready',
+      result: { package: pkgComplex, markdown: '' },
+      jsonText: '{}',
+      error: null,
+      viewMode: 'read',
+      tocOpen: false,
+      availableAgents: CATALOG
+    });
+    const complexNames = [...complexHtml.matchAll(/class="pkg-seat-name">([^<]+)<\/span>/g)].map((m) => m[1]);
+    assert.equal(complexNames.length, complexSeats.length);
+    assert.equal(
+      new Set(complexNames).size,
+      complexSeats.length,
+      `Complex seat names must all be unique, got: ${JSON.stringify(complexNames)}`
+    );
+    assert.deepEqual(complexNames, [
+      '评审 #3',
+      '评审 #4',
+      '评审 #1 #2',
+      '评审 #1 #3',
+      '评审 #1 #1',
+      '评审 #2',
+      'Claude #2',
+      'Claude #3',
+      'Claude #1',
+      'custom-agent #1',
+      'custom-agent #2'
+    ]);
+    for (const s of complexSeats) {
+      assert.equal(complexHtml.includes(s.seatId), false);
+    }
   });
 });

@@ -71,6 +71,37 @@ function stripInlineMarkdown(line: string): string {
     .trim();
 }
 
+interface CodeFenceOpen {
+  readonly char: '`' | '~';
+  readonly length: number;
+  readonly lang: string;
+}
+
+function parseCodeFenceOpen(trimmedLine: string): CodeFenceOpen | null {
+  const backtick = /^(`{3,})([^`]*)$/.exec(trimmedLine);
+  if (backtick && backtick[1]) {
+    const info = (backtick[2] ?? '').trim();
+    const lang = info ? (info.split(/\s+/, 1)[0] ?? '') : '';
+    return { char: '`', length: backtick[1].length, lang };
+  }
+  const tilde = /^(~{3,})(.*)$/.exec(trimmedLine);
+  if (tilde && tilde[1]) {
+    const info = (tilde[2] ?? '').trim();
+    const lang = info ? (info.split(/\s+/, 1)[0] ?? '') : '';
+    return { char: '~', length: tilde[1].length, lang };
+  }
+  return null;
+}
+
+function isCodeFenceClose(
+  trimmedLine: string,
+  fenceChar: '`' | '~',
+  minLength: number
+): boolean {
+  const match = (fenceChar === '`' ? /^(`{3,})\s*$/ : /^(~{3,})\s*$/).exec(trimmedLine);
+  return Boolean(match && match[1] && match[1].length >= minLength);
+}
+
 /**
  * 从原始发言文本中提炼干净的 1 行主观点 + 2 行摘要，去除裸露的 Markdown 符号噪音，
  * 让侧栏列表保持轻量呼吸感而非 420 字纯文本墙。
@@ -82,14 +113,25 @@ export function extractStatementDigest(raw: string): StatementDigestParts {
   }
 
   const cleanLines: string[] = [];
-  let inCodeFence = false;
+  let codeFenceChar: '`' | '~' | null = null;
+  let codeFenceLen = 0;
   for (const rawLine of normalized.split('\n')) {
     const trimmed = rawLine.trim();
-    if (trimmed.startsWith('```')) {
-      inCodeFence = !inCodeFence;
+    if (codeFenceChar === null) {
+      const openFence = parseCodeFenceOpen(trimmed);
+      if (openFence) {
+        codeFenceChar = openFence.char;
+        codeFenceLen = openFence.length;
+        continue;
+      }
+    } else {
+      if (isCodeFenceClose(trimmed, codeFenceChar, codeFenceLen)) {
+        codeFenceChar = null;
+        codeFenceLen = 0;
+      }
       continue;
     }
-    if (inCodeFence || !trimmed) continue;
+    if (!trimmed) continue;
     const cleaned = stripInlineMarkdown(trimmed);
     if (cleaned) {
       cleanLines.push(cleaned);
@@ -154,7 +196,7 @@ export function renderSafeMarkdown(raw: string): string {
   const normalized = raw.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   const parts: string[] = [];
-  let inCode = false;
+  let codeFenceChar: '`' | '~' | null = null;
   let codeFenceLen = 0;
   let codeLang = '';
   let codeLines: string[] = [];
@@ -180,7 +222,7 @@ export function renderSafeMarkdown(raw: string): string {
     parts.push(
       `<div class="md-code-block">${langBar}<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre></div>`
     );
-    inCode = false;
+    codeFenceChar = null;
     codeFenceLen = 0;
     codeLang = '';
     codeLines = [];
@@ -188,20 +230,19 @@ export function renderSafeMarkdown(raw: string): string {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!inCode) {
-      const openFence = /^(`{3,})\s*([a-zA-Z0-9_+-]*)\s*$/.exec(trimmed);
-      if (openFence && openFence[1]) {
+    if (codeFenceChar === null) {
+      const openFence = parseCodeFenceOpen(trimmed);
+      if (openFence) {
         flushParagraph();
         closeList();
-        inCode = true;
-        codeFenceLen = openFence[1].length;
-        codeLang = openFence[2] ?? '';
+        codeFenceChar = openFence.char;
+        codeFenceLen = openFence.length;
+        codeLang = openFence.lang;
         codeLines = [];
         continue;
       }
     } else {
-      const closeFence = /^(`{3,})\s*$/.exec(trimmed);
-      if (closeFence && closeFence[1] && closeFence[1].length >= codeFenceLen) {
+      if (isCodeFenceClose(trimmed, codeFenceChar, codeFenceLen)) {
         flushCodeBlock();
         continue;
       }
@@ -261,7 +302,7 @@ export function renderSafeMarkdown(raw: string): string {
 
   flushParagraph();
   closeList();
-  if (inCode) {
+  if (codeFenceChar !== null) {
     flushCodeBlock();
   }
 

@@ -1114,6 +1114,8 @@ export function createPluginPanelController(
       clearSelectedHistoryDetailState(state);
       state.selectedHistoryMeetingId = meetingId;
       state.historyMeetingTab = 'conclusion';
+    } else if (!state.decisionPackageOpen) {
+      invalidateDecisionPackageCache();
     }
     notify(true);
     await Promise.all([
@@ -1126,7 +1128,43 @@ export function createPluginPanelController(
     }
   }
 
-  async function fetchDecisionPackage(meetingId: string): Promise<void> {
+  function invalidateDecisionPackageCache(): void {
+    ++decisionPackageSeq;
+    state.decisionPackageMeetingId = null;
+    state.decisionPackageStatus = 'idle';
+    state.decisionPackageResult = null;
+    state.decisionPackageJsonText = '';
+    state.decisionPackageError = null;
+    state.decisionPackageRawSelected = false;
+  }
+
+  async function refreshSelectedHistoryAndPackage(meetingId: string): Promise<void> {
+    const shouldReloadPackage =
+      state.viewMode === 'history' &&
+      state.decisionPackageOpen &&
+      state.selectedHistoryDetail !== null &&
+      state.selectedHistoryDetail.meetingId === meetingId &&
+      state.selectedHistoryDetail.closedAt !== null;
+    if (!shouldReloadPackage) {
+      invalidateDecisionPackageCache();
+    }
+    await Promise.all([
+      fetchHistoryMeetingDetail(meetingId),
+      fetchHistoryStatementsWindow(meetingId),
+      fetchHistoryFollowupsWindow(meetingId),
+      shouldReloadPackage
+        ? fetchDecisionPackage(meetingId, { preserveViewMode: true })
+        : Promise.resolve()
+    ]);
+    if (state.selectedHistoryMeetingId === meetingId) {
+      await ensureAnswerFollowupDetails(meetingId, true);
+    }
+  }
+
+  async function fetchDecisionPackage(
+    meetingId: string,
+    options?: { readonly preserveViewMode?: boolean }
+  ): Promise<void> {
     if (!client) return;
     if (state.viewMode !== 'history' || state.selectedHistoryMeetingId !== meetingId) return;
     const detail = state.selectedHistoryDetail;
@@ -1140,7 +1178,9 @@ export function createPluginPanelController(
     state.decisionPackageResult = null;
     state.decisionPackageJsonText = '';
     state.decisionPackageError = null;
-    state.decisionPackageViewMode = 'read';
+    if (!options?.preserveViewMode) {
+      state.decisionPackageViewMode = 'read';
+    }
     state.decisionPackageTocOpen = false;
     state.decisionPackageRawSelected = false;
     notify(true);
@@ -1160,6 +1200,7 @@ export function createPluginPanelController(
       state.decisionPackageResult = null;
       state.decisionPackageJsonText = '';
       state.decisionPackageError = res.error;
+      state.decisionPackageRawSelected = false;
       notify(true);
       return;
     }
@@ -1168,6 +1209,7 @@ export function createPluginPanelController(
     state.decisionPackageResult = res.value;
     state.decisionPackageJsonText = JSON.stringify(res.value.package, null, 2);
     state.decisionPackageError = null;
+    state.decisionPackageRawSelected = false;
     notify(true);
   }
 
@@ -1510,20 +1552,37 @@ export function createPluginPanelController(
     if (!panel) return;
 
     const justClosed = prevPanelState === 'meeting' && panel.state !== 'meeting';
-    if (justClosed) {
+    const readingOpenPackage = state.viewMode === 'history' && state.decisionPackageOpen;
+    if (justClosed && !readingOpenPackage) {
       state.userPinnedSetup = false;
       state.historyOpenedManually = false;
     }
 
     if (panel.state === 'meeting') {
-      if (prevPanelState !== 'meeting' && !state.historyOpenedManually && state.viewMode === 'history') {
+      if (
+        prevPanelState !== 'meeting' &&
+        !state.historyOpenedManually &&
+        !state.decisionPackageOpen &&
+        state.viewMode === 'history'
+      ) {
         state.viewMode = 'current';
         state.historyDrawerOpen = false;
         state.decisionPackageOpen = false;
         state.decisionPackageTocOpen = false;
+        state.decisionPackageRawSelected = false;
         notify(true);
       }
       await fetchHistoryList();
+      if (seq !== requestSeq) {
+        return;
+      }
+      if (mode === 'manual_reload') {
+        if (state.viewMode === 'history' && state.selectedHistoryMeetingId) {
+          await refreshSelectedHistoryAndPackage(state.selectedHistoryMeetingId);
+        } else {
+          invalidateDecisionPackageCache();
+        }
+      }
       return;
     }
 
@@ -1534,27 +1593,26 @@ export function createPluginPanelController(
 
     const newest = state.historyItems[0];
     if (!newest) {
+      if (mode === 'manual_reload') {
+        invalidateDecisionPackageCache();
+      }
       return;
     }
 
-    if (justClosed && !state.dirty) {
+    if (justClosed && !state.dirty && !(state.viewMode === 'history' && state.decisionPackageOpen)) {
       await openHistoryMeetingById(newest.meetingId, false);
       return;
     }
 
     if (state.viewMode === 'history' && state.selectedHistoryMeetingId) {
       if (mode === 'manual_reload') {
-        const targetMeetingId = state.selectedHistoryMeetingId;
-        await Promise.all([
-          fetchHistoryMeetingDetail(targetMeetingId),
-          fetchHistoryStatementsWindow(targetMeetingId),
-          fetchHistoryFollowupsWindow(targetMeetingId)
-        ]);
-        if (state.selectedHistoryMeetingId === targetMeetingId) {
-          await ensureAnswerFollowupDetails(targetMeetingId, true);
-        }
+        await refreshSelectedHistoryAndPackage(state.selectedHistoryMeetingId);
       }
       return;
+    }
+
+    if (mode === 'manual_reload') {
+      invalidateDecisionPackageCache();
     }
 
     if (!state.dirty && !state.userPinnedSetup && state.viewMode === 'current') {
@@ -1573,6 +1631,13 @@ export function createPluginPanelController(
     }
 
     const seq = ++requestSeq;
+    if (mode === 'manual_reload') {
+      if (state.decisionPackageOpen) {
+        ++decisionPackageSeq;
+      } else {
+        invalidateDecisionPackageCache();
+      }
+    }
     if (mode !== 'event_sync') {
       ++saveSeq;
       state.saveStatus = 'idle';
@@ -1609,6 +1674,10 @@ export function createPluginPanelController(
     const businessError = !panelRes.ok ? panelRes.error : !configRes.ok ? configRes.error : null;
     if (businessError) {
       state.readError = businessError;
+      state.decisionPackageRawSelected = false;
+      if (mode === 'manual_reload') {
+        invalidateDecisionPackageCache();
+      }
       if (
         businessError.code === 'integration_required' ||
         businessError.code === 'integration_unavailable'
@@ -1642,6 +1711,10 @@ export function createPluginPanelController(
 
     if (!sameProjectIdentity(panelRes.value.project, configRes.value.project)) {
       state.hostStatus = 'error';
+      state.decisionPackageRawSelected = false;
+      if (mode === 'manual_reload') {
+        invalidateDecisionPackageCache();
+      }
       state.readError = {
         code: 'project_changed',
         message: '面板状态与配置快照所属项目不一致，请重新读取。'
@@ -1853,6 +1926,7 @@ export function createPluginPanelController(
         state.historyOpenedManually = false;
         state.decisionPackageOpen = false;
         state.decisionPackageTocOpen = false;
+        state.decisionPackageRawSelected = false;
         if (state.panel?.state !== 'meeting') {
           state.userPinnedSetup = true;
         }
@@ -1907,6 +1981,7 @@ export function createPluginPanelController(
       state.historyOpenedManually = false;
       state.decisionPackageOpen = false;
       state.decisionPackageTocOpen = false;
+      state.decisionPackageRawSelected = false;
       if (state.panel?.state !== 'meeting') {
         state.userPinnedSetup = true;
       }
@@ -1914,6 +1989,20 @@ export function createPluginPanelController(
     },
 
     async reloadHistoryList(): Promise<void> {
+      if (
+        state.viewMode === 'history' &&
+        state.decisionPackageOpen &&
+        state.selectedHistoryMeetingId &&
+        state.selectedHistoryDetail?.meetingId === state.selectedHistoryMeetingId &&
+        state.selectedHistoryDetail.closedAt !== null
+      ) {
+        await Promise.all([
+          fetchHistoryList(),
+          fetchDecisionPackage(state.selectedHistoryMeetingId, { preserveViewMode: true })
+        ]);
+        return;
+      }
+      invalidateDecisionPackageCache();
       await fetchHistoryList();
     },
 
@@ -1930,15 +2019,7 @@ export function createPluginPanelController(
 
     async reloadSelectedHistory(): Promise<void> {
       if (!state.selectedHistoryMeetingId) return;
-      const meetingId = state.selectedHistoryMeetingId;
-      await Promise.all([
-        fetchHistoryMeetingDetail(meetingId),
-        fetchHistoryStatementsWindow(meetingId),
-        fetchHistoryFollowupsWindow(meetingId)
-      ]);
-      if (state.selectedHistoryMeetingId === meetingId) {
-        await ensureAnswerFollowupDetails(meetingId, true);
-      }
+      await refreshSelectedHistoryAndPackage(state.selectedHistoryMeetingId);
     },
 
     async openDecisionPackage(): Promise<void> {
@@ -1969,7 +2050,7 @@ export function createPluginPanelController(
       if (!meetingId || !detail || detail.meetingId !== meetingId || detail.closedAt === null) {
         return;
       }
-      await fetchDecisionPackage(meetingId);
+      await fetchDecisionPackage(meetingId, { preserveViewMode: true });
     },
 
     closeDecisionPackage(): void {
