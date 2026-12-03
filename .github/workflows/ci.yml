@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: 测试、类型与完整插件包
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # 先安装 packageManager 指定的 pnpm，再让 setup-node 查询其缓存目录。
+      - name: 安装锁定的 pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: 安装要求的 Node 并缓存 pnpm store
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: package.json
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: 按锁文件安装开发依赖
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: 类型检查与完整隔离构建
+        shell: bash
+        run: |
+          pnpm build --isolated | tee "$RUNNER_TEMP/refra-build.log"
+          package=$(sed -n 's/^Orca plugin package: //p' "$RUNNER_TEMP/refra-build.log")
+          test -n "$package"
+          test -f "$package/worker.mjs"
+          echo "REFRA_TEST_PACKAGE=$package" >> "$GITHUB_ENV"
+
+      # 完整测试包含真实构建包的结构与运行验收，不冒充 orca validate。
+      - name: 隔离 HOME 运行全量测试与包验收
+        shell: bash
+        run: |
+          test -n "$REFRA_TEST_PACKAGE"
+          HOME=$(mktemp -d "$RUNNER_TEMP/refra-test-home-XXXXXX") pnpm test

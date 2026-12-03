@@ -5,6 +5,7 @@ import { skillTemplate } from '../src/plugin/user-integration.ts'
 
 const mode = process.argv[2]
 if ((mode !== undefined && mode !== '--isolated') || process.argv.length > 3) throw new Error('Usage: node scripts/build-plugin.ts [--isolated]')
+await mkdir(resolve('.orca'), { recursive: true })
 const dist = mode ? await mkdtemp(resolve('.orca/refra-ordinary-')) : resolve('dist')
 const stage = await mkdtemp(resolve('.orca/refra-build-'))
 try {
