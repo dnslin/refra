@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict'
-import { readdir, realpath } from 'node:fs/promises'
+import { readdir, realpath, writeFile } from 'node:fs/promises'
 import test, { after } from 'node:test'
 import type { JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import activate, { deactivate } from '../src/plugin/worker.ts'
 import { contractVersion, pluginRequests } from '../src/shared/plugin-contract.ts'
-import type { ConfigurationSnapshot, PluginResult, PreparationConfiguration, ProjectIdentity } from '../src/shared/plugin-contract.ts'
+import type { ConfigurationSnapshot, DecisionPackageResult, PluginResult, PreparationConfiguration, ProjectIdentity } from '../src/shared/plugin-contract.ts'
 import type { IntegrationPlanView } from '../src/shared/integration-contract.ts'
 import type { IntegrationState } from '../src/plugin/worker-integration.ts'
 import { workerInstallation } from './fixtures/worker-installation.ts'
 import { applicationDirectories } from '../src/plugin/application-runtime.ts'
-import { deliveryName, publishDelivery, readDelivery } from '../src/plugin/host-protocol.ts'
+import { deliveryName, publishDelivery, readDelivery, regularDatabase } from '../src/plugin/host-protocol.ts'
 import type { HostCommand, ReceiptEnvelope } from '../src/plugin/host-protocol.ts'
 import type { HostAction, PanelSnapshot, ProposalWork } from '../src/shared/plugin-contract.ts'
+import { MeetingStore, probeSQLite } from '../src/plugin/meeting-store.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 after(async () => { for (const cleanup of cleanups) await cleanup() })
@@ -54,8 +55,6 @@ function standInHost(roots = { a: import.meta.dirname, b: import.meta.dirname })
   }))
   let active: string | null = first.workspaceId
   let truncated = false
-  let unavailable = false
-  let rejectWrites = false
   let nextFocus: string | undefined
   let catalogResponse: unknown = { agents: catalog }
   let catalogError: Error | undefined
@@ -97,12 +96,10 @@ function standInHost(roots = { a: import.meta.dirname, b: import.meta.dirname })
     storage: {
       async get(key: string) {
         calls.push('storage:get')
-        if (unavailable && key.startsWith('preparation-v2-')) throw new Error('read refused')
         return (key.startsWith('preparation-v2-') ? data : installationData).get(key) ?? null
       },
       async set(key: string, value: JsonValue) {
         calls.push('storage:set')
-        if (rejectWrites) throw new Error('write refused')
         const target = key.startsWith('preparation-v2-') ? data : installationData
         target.set(key, structuredClone(value))
       },
@@ -121,6 +118,15 @@ function standInHost(roots = { a: import.meta.dirname, b: import.meta.dirname })
       },
     },
     log: (message: string) => { logs.push(message) },
+  }
+  async function database() {
+    const state = await handlers.get('refra.integration.read')!(undefined, context) as IntegrationState
+    assert.ok(state.application)
+    const row = rows.find(row => row.id === active)!
+    const scope = { projectId: row.projectId, workspaceId: row.id, root: await realpath(row.path) }
+    const dirs = await applicationDirectories(state.application, { ...scope, projectId: `repo:${row.projectId}` }, true)
+    assert.ok(dirs)
+    return { scope, filename: await regularDatabase(dirs.state) }
   }
   return {
     async start() {
@@ -150,8 +156,16 @@ function standInHost(roots = { a: import.meta.dirname, b: import.meta.dirname })
     setEvidence: (responses: Record<string, unknown>) => installation!.setEvidence(responses),
     setActive: (workspaceId: string | null) => { active = workspaceId },
     setTruncated: (value: boolean) => { truncated = value },
-    setUnavailable: (value: boolean) => { unavailable = value },
-    refuseWrites: (value: boolean) => { rejectWrites = value },
+    async setUnavailable() { await writeFile((await database()).filename, 'fixture corrupt SQLite') },
+    async refuseWrites(value: boolean) {
+      const { sqlite } = await probeSQLite()
+      assert.ok(sqlite)
+      const { scope, filename } = await database()
+      const store = new MeetingStore(sqlite, filename, scope)
+      store.close()
+      const db = new sqlite.DatabaseSync(filename)
+      try { db.exec(value ? "CREATE TRIGGER refuse_preparation BEFORE INSERT ON preparation BEGIN SELECT RAISE(ABORT, 'write refused'); END;" : 'DROP TRIGGER refuse_preparation') } finally { db.close() }
+    },
     switchOnList: (workspaceId: string) => { nextFocus = workspaceId },
     async focus(workspaceId: string) { active = workspaceId; await onWorkspaceChanged?.() },
     async request(name: string, input?: unknown) {
@@ -199,7 +213,8 @@ test('configuration is isolated by workspace and project; stale saves cannot fol
     await host.request(pluginRequests.saveConfiguration, save(second))
     await host.focus(third.workspaceId)
     assert.match(JSON.stringify(await host.request(pluginRequests.readConfiguration)), /"configuration":null/)
-    assert.equal(host.data.size, 2)
+    await host.focus(first.workspaceId)
+    assert.match(JSON.stringify(await host.request(pluginRequests.readConfiguration)), /"revision":1/)
   } finally { await deactivate() }
 })
 
@@ -233,7 +248,7 @@ test('ambiguous, truncated, missing and changing host context is not an empty me
     host.rows.pop()
     host.switchOnList(second.workspaceId)
     assert.match(JSON.stringify(await host.request(pluginRequests.saveConfiguration, save())), /project_changed/)
-    assert.equal(host.data.size, 0)
+    assert.match(JSON.stringify(await host.request(pluginRequests.readConfiguration)), /"configuration":null/)
   } finally { await deactivate() }
 })
 
@@ -245,10 +260,10 @@ test('invalid fields and storage faults do not commit, and concurrent saves cann
     const rejected = JSON.stringify(await host.request(pluginRequests.saveConfiguration, invalid))
     assert.match(rejected, /"field":"topic"/)
     assert.match(rejected, /"field":"seats\.1\.seatId"/)
-    host.refuseWrites(true)
+    await host.refuseWrites(true)
     assert.match(JSON.stringify(await host.request(pluginRequests.saveConfiguration, save())), /storage_unavailable/)
-    assert.equal(host.data.size, 0)
-    host.refuseWrites(false)
+    assert.match(JSON.stringify(await host.request(pluginRequests.readConfiguration)), /"revision":0/)
+    await host.refuseWrites(false)
     const results = await Promise.all([
       host.request(pluginRequests.saveConfiguration, save()),
       host.request(pluginRequests.saveConfiguration, { ...save(), configuration: { ...configuration, topic: '不能覆盖' } }),
@@ -256,7 +271,7 @@ test('invalid fields and storage faults do not commit, and concurrent saves cann
     assert.match(JSON.stringify(results[0]), /"revision":1/)
     assert.match(JSON.stringify(results[1]), /revision_conflict/)
     assert.match(JSON.stringify(await host.request(pluginRequests.readConfiguration)), /选择数据格式/)
-    host.setUnavailable(true)
+    await host.setUnavailable()
     assert.match(JSON.stringify(await host.request(pluginRequests.readPanel)), /storage_unavailable/)
   } finally { await deactivate() }
 })
@@ -331,7 +346,7 @@ test('empty, malformed and failing directories stay distinct and can be retried'
     const failed = JSON.stringify(await host.request(pluginRequests.saveConfiguration, save()))
     assert.match(failed, /agent_catalog_unavailable/)
     assert.doesNotMatch(failed, /host-private/)
-    assert.equal(host.data.size, 0)
+    assert.match(JSON.stringify(await host.request(pluginRequests.readConfiguration)), /"configuration":null/)
 
     host.setCatalogError()
     host.setCatalog({ agents: catalog })
@@ -349,7 +364,6 @@ test('a previously offered Agent cannot overwrite installed preparation after re
     await host.request(pluginRequests.listAvailableAgents)
     const saved = await host.request(pluginRequests.saveConfiguration, { ...save(), configuration: configured }) as PluginResult<unknown>
     assert.ok(saved.ok)
-    const [[key]] = host.data.entries()
     host.setCatalog({ agents: [catalog[0]] })
     const read = await host.request(pluginRequests.readConfiguration) as PluginResult<ConfigurationSnapshot>
     assert.ok(read.ok)
@@ -363,7 +377,7 @@ test('a previously offered Agent cannot overwrite installed preparation after re
     const invalid = await host.request(pluginRequests.saveConfiguration, { ...save(first, 1), configuration: blankRole }) as PluginResult<unknown>
     assert.ok(!invalid.ok)
     assert.equal(invalid.error.fields?.[0].field, 'seats.0.role')
-    assert.deepEqual(host.data.get(key), { revision: 1, configuration: configured })
+    assert.deepEqual(await host.request(pluginRequests.readConfiguration), read)
   } finally { await deactivate() }
 })
 
@@ -404,6 +418,10 @@ test('Worker consumes the complete application lifecycle and protects active mee
     const { meetingId, inputVersion } = created
     assert.equal(created.binding, 'bound')
     assert.equal(created.budget?.callLimit, 5)
+    const unclosed = await host.request(pluginRequests.readDecisionPackage, { meetingId }) as PluginResult<DecisionPackageResult>
+    assert.ok(!unclosed.ok && unclosed.error.code === 'meeting_not_closed')
+    const invalid = await host.request(pluginRequests.readDecisionPackage, { meetingId: '' }) as PluginResult<DecisionPackageResult>
+    assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
     const panel = value(await host.request(pluginRequests.readPanel) as PluginResult<PanelSnapshot>)
     assert.equal(panel.state, 'meeting')
     assert.equal(panel.project.projectId, first.projectId)
@@ -517,6 +535,21 @@ test('Worker consumes the complete application lifecycle and protects active mee
     assert.equal(history.items[0].meetingId, meetingId)
     const archived = value(await host.request(pluginRequests.readMeeting, { meetingId }) as PluginResult<{hostSummary:string}>)
     assert.equal(archived.hostSummary, 'fixture收口结论')
+    const configBeforePackage = structuredClone([...host.data])
+    const terminalsBeforePackage = host.created.length
+    const complete = value(await host.request(pluginRequests.readDecisionPackage, { meetingId }) as PluginResult<DecisionPackageResult>)
+    assert.equal(complete.package.meeting.hostSummary, 'fixture收口结论')
+    assert.equal(complete.package.meeting.conclusion?.outcome, 'consensus')
+    assert.equal(complete.package.rounds[0].round.candidate.text, '版本化候选')
+    assert.deepEqual(complete.package.statements.filter(item => item.kind === 'proposal').map(item => item.statementId), proposalIds)
+    assert.equal(complete.package.statements.length, 5)
+    assert.equal(complete.package.followups[0].question, question.question)
+    assert.equal(complete.package.followups[0].candidate, undefined)
+    assert.ok(complete.markdown.includes('fixture收口结论') && complete.markdown.includes('只追问第二席位'))
+    assert.deepEqual([...host.data], configBeforePackage)
+    assert.equal(host.created.length, terminalsBeforePackage)
+    const missingPackage = await host.request(pluginRequests.readDecisionPackage, { meetingId: 'absent-meeting' }) as PluginResult<DecisionPackageResult>
+    assert.ok(!missingPackage.ok && missingPackage.error.code === 'meeting_not_found')
     assert.ok(host.posts.some(post => post.event === 'refra.panel.changed' && post.payload && typeof post.payload === 'object'
       && 'projectId' in post.payload && post.payload.projectId === first.projectId))
     const removal = await host.request('refra.integration.plan', { operation: 'remove' }) as IntegrationPlanView

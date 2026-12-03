@@ -12,10 +12,8 @@ const { planUserInstallation, applyUserInstallation } = await import(pathToFileU
 const { resolveSkillEntry } = await import(pathToFileURL(join(repo, 'src/plugin/skill-entry.ts')))
 const { readApplicationRuntime } = await import(pathToFileURL(join(repo, 'src/plugin/application-runtime.ts')))
 const status = { ok: true, result: { target: { kind: 'local' }, app: { running: true, pid: process.pid }, runtime: { runtimeId: 'runtime-A', appVersion: '1.4.277', reachable: true } }, _meta: { runtimeId: 'runtime-A' } }
-const records = new Map()
 const flags = ['--permission', `--allow-fs-read=${repo}`, `--allow-fs-read=${home}`, `--allow-fs-read=${project}`, `--allow-fs-write=${home}`, '--allow-child-process']
 const input = { home, projects: { roots: [project], truncated: false }, workspaces: { roots: [project], truncated: false }, queryStatus: async () => status,
-  store: { async get(key) { return records.get(key) ?? null }, async set(key, value) { records.set(key, value) } },
   resources: { clientCommand: [process.execPath, ...flags, join(repo, 'src/plugin/host-cli.ts')], entryCommand: [process.execPath, ...flags, join(repo, 'src/plugin/skill-client.ts')] } }
 await assert.rejects(writeFile(join(project, 'must-not-write'), 'forbidden'), { code: 'ERR_ACCESS_DENIED' })
 const plan = await planUserInstallation(input)

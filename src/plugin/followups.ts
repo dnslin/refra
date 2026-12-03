@@ -100,7 +100,8 @@ export class Followups {
 
   read(meetingId: string, requestId: string): FollowupDetail | undefined {
     const row = this.#row(requestId)
-    if (row?.meeting_id === meetingId) return { ...item(row), question: row.question }
+    if (row?.meeting_id === meetingId) return { ...item(row), question: row.question,
+      ...(row.candidate ? { candidate: JSON.parse(row.candidate) as NonNullable<FollowupDetail['candidate']> } : {}) }
   }
 
   counts(meetingId: string, throughRound?: number) {

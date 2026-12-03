@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { contractVersion, defaultMaxDiscussionRounds } from '../shared/plugin-contract.ts'
 import type { AttemptScope, ConfigurationSnapshot, HostAction, HostReceipt, HostRecoveryAction, MeetingHistory, MeetingSummary, PluginFailureCode, PluginResult, WorkerRuntime } from '../shared/plugin-contract.ts'
@@ -14,6 +14,8 @@ import { Discussions, initDiscussion } from './discussion.ts'
 import { Followups, initFollowups } from './followups.ts'
 import type { ReminderJob } from './reminder-bridge.ts'
 import { HostRecoveries, initHostRecoveries, recoveryObjective } from './host-recovery.ts'
+import { parseConfiguration, validRevision } from './configuration.ts'
+import type { PreparationConfiguration } from '../shared/plugin-contract.ts'
 
 export function success<T>(value: T): PluginResult<T> { return { contractVersion, ok: true, value } }
 export function failure(code: PluginFailureCode, message: string): PluginResult<never> {
@@ -54,9 +56,12 @@ export class MeetingStore {
   readonly followups: Followups
   readonly #hasMeetingHosts: boolean
   readonly #recoveries: HostRecoveries
+  readonly #scope: ProjectScope
+  readonly #hasPreparation: boolean
 
   constructor(sqlite: SQLiteModule, path: string, scope: ProjectScope, readOnly = false) {
     this.#db = new sqlite.DatabaseSync(path, { readOnly })
+    this.#scope = scope
     try {
       this.#db.exec('PRAGMA busy_timeout=750;')
       if (!readOnly) this.#db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA;')
@@ -64,6 +69,7 @@ export class MeetingStore {
         this.#db.exec(`
           CREATE TABLE IF NOT EXISTS project (singleton INTEGER PRIMARY KEY CHECK (singleton=1), scope TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS binding (singleton INTEGER PRIMARY KEY CHECK (singleton=1), host TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS preparation (singleton INTEGER PRIMARY KEY CHECK (singleton=1), revision INTEGER NOT NULL, configuration TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS meetings (
             id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, request_payload TEXT NOT NULL,
             summary TEXT NOT NULL, dispatched INTEGER NOT NULL DEFAULT 0,
@@ -86,6 +92,7 @@ export class MeetingStore {
       this.discussions = new Discussions(this.#db)
       this.followups = new Followups(this.#db, this.firstRound, this.discussions.exists)
       this.#hasMeetingHosts = !!this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meeting_hosts'").get()
+      this.#hasPreparation = !!this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation'").get()
       this.#recoveries = new HostRecoveries(this.#db)
     } catch (error) { this.#db.close(); throw error }
   }
@@ -106,6 +113,27 @@ export class MeetingStore {
   }
 
   close() { this.#db.close() }
+
+  readConfiguration(): Pick<ConfigurationSnapshot, 'revision' | 'configuration'> {
+    const row = this.#hasPreparation && this.#db.prepare('SELECT revision, configuration FROM preparation WHERE singleton=1').get()
+    if (!row) return { revision: 0, configuration: null }
+    if (!validRevision(row.revision) || row.revision === 0) throw new Error('准备配置记录的版本无效。')
+    const parsed = parseConfiguration(JSON.parse(String(row.configuration)), { requireRole: true })
+    if ('fields' in parsed) throw new Error('已保存的准备配置格式无效。')
+    return { revision: row.revision, configuration: parsed.configuration }
+  }
+
+  saveConfiguration(expectedRevision: number, configuration: PreparationConfiguration): PluginResult<{ revision: number }> {
+    return this.#transaction(() => {
+      const saved = this.readConfiguration()
+      if (saved.revision !== expectedRevision) return failure('revision_conflict', '配置已更新；请重读后再保存。')
+      const revision = saved.revision + 1
+      if (!validRevision(revision)) throw new Error('准备配置版本已达上限。')
+      this.#db.prepare('INSERT INTO preparation VALUES (1, ?, ?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision, configuration=excluded.configuration')
+        .run(revision, JSON.stringify(configuration))
+      return success({ revision })
+    })
+  }
 
   binding(): HostIdentity | null {
     const row = this.#db.prepare('SELECT host FROM binding WHERE singleton=1').get()
@@ -315,13 +343,16 @@ export class MeetingStore {
   }
 
   // Called only from apply(), after checking the locally originating terminal (and Run for meeting mutations).
-  mutate(command: HostCommand, configuration?: ConfigurationSnapshot, evidence: RoundEvidence = {}): HostResult {
+  mutate(command: HostCommand, evidence: RoundEvidence = {}): HostResult {
     const { action, actor } = command
     if (action.operation === 'recover-host' || action.operation === 'prepare-recover') {
       return failure('host_binding_unverified', '恢复必须独立核验新旧主持身份。')
     }
     if (action.operation === 'configuration') {
-      return configuration ? success({ state: 'configuration', ...configuration }) : failure('storage_unavailable', '无法读取准备配置。')
+      const workspaceId = this.#scope.workspaceId
+      const project = { hostId: 'local', projectId: this.#scope.projectId, workspaceName: '',
+        workspaceId: /[\\/]/.test(workspaceId) ? `refra:${createHash('sha256').update(workspaceId).digest('hex')}` : workspaceId }
+      return success({ state: 'configuration', project, ...this.readConfiguration() })
     }
     if (action.operation === 'bind') {
       if (!hasRun(actor)) return failure('host_binding_required', '原终端没有协调者 Run。')
@@ -346,6 +377,7 @@ export class MeetingStore {
         if (prior.request_payload !== payload) return failure('request_id_conflict', '同一 requestId 对应不同的建会意图。')
         return success({ state: 'meeting', binding: 'bound', ...this.visible(this.#projectMeeting(JSON.parse(String(prior.summary)) as NewMeeting)) })
       }
+      const configuration = this.readConfiguration()
       if (!configuration?.configuration || configuration.revision !== action.configurationRevision) {
         return failure('revision_conflict', '已保存配置与确认的 revision 不一致；请重新读取并确认。')
       }

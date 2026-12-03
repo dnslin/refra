@@ -16,6 +16,7 @@ import type { HostCommand, ReceiptEnvelope } from '../src/plugin/host-protocol.t
 import { MeetingStore, probeSQLite } from '../src/plugin/meeting-store.ts'
 import { applicationState } from './fixtures/application-state.ts'
 import { applicationDirectories } from '../src/plugin/application-runtime.ts'
+import { savePreparation } from './fixtures/saved-preparation.ts'
 
 const sqlite = (await probeSQLite()).sqlite
 assert.ok(sqlite, 'offline suite requires built-in Node SQLite')
@@ -81,7 +82,7 @@ test('a SQLite failure writing the create receipt rolls back both meeting and bi
   try {
     database.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON commands BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;")
     const command = f.command('create-and-rollback', { operation: 'create', configurationRevision: 3, requestId: 'atomic' })
-    assert.throws(() => store.apply(command, () => store.mutate(command, f.config())), /receipt write failed/)
+    assert.throws(() => store.apply(command, () => store.mutate(command)), /receipt write failed/)
     assert.equal(store.binding(), null)
     assert.equal(store.meeting(), null)
     assert.equal(database.prepare('SELECT count(*) AS n FROM meeting_hosts').get()?.n, 0)
@@ -121,7 +122,12 @@ async function fixture(t: TestContext, configuration?: PreparationConfiguration)
       { seatId: 'b', agent: 'codex', role: '评审', displayName: 'B' },
     ] },
   } satisfies ConfigurationSnapshot)
-  const service = (startedAt = 0) => createHostService({ application: runtime, sqlite, startedAt, query, configuration: async () => config(),
+  const persist = () => {
+    const store = new MeetingStore(sqlite!, join(dirs.state, 'meetings.sqlite'), scope)
+    try { savePreparation(store, config()) } finally { store.close() }
+  }
+  persist()
+  const service = (startedAt = 0) => createHostService({ application: runtime, sqlite, startedAt, query,
     changed() {}, report(_operation, error) { throw error } })
   const workspaces = [{ id: scope.workspaceId, projectId: scope.projectId, hostId: 'local', path: root }]
   const projects = async () => [{ id: scope.projectId, hostId: 'local', path: root, kind: 'git' as const }]
@@ -135,7 +141,7 @@ async function fixture(t: TestContext, configuration?: PreparationConfiguration)
     return (await readDelivery(dirs.receipts, name) as ReceiptEnvelope).result
   }
   return { runtime, actor, scope, dirs, query, service, workspaces, projects, command, deliver, config, lookups: () => lookups,
-    revise: (max?: number) => { revision++; maxDiscussionRounds = max }, expire: () => { incarnationId = 'instance-replaced' }, unavailable: () => { failQuery = true } }
+    revise: (max?: number) => { revision++; maxDiscussionRounds = max; persist() }, expire: () => { incarnationId = 'instance-replaced' }, unavailable: () => { failQuery = true } }
 }
 
 function errorCode(result: PluginResult<HostReceipt>) {
@@ -336,16 +342,16 @@ test('two Node processes competing for the same project cannot create two active
   const script = `
     import * as sqlite from 'node:sqlite';
     import { MeetingStore } from ${JSON.stringify(module)};
-    const [filename, rawCommand, rawConfiguration, rawScope] = process.argv.slice(1);
+    const [filename, rawCommand, rawScope] = process.argv.slice(1);
     const command = JSON.parse(rawCommand);
     const store = new MeetingStore(sqlite, filename, JSON.parse(rawScope));
-    try { console.log(JSON.stringify(store.apply(command, () => store.mutate(command, JSON.parse(rawConfiguration))))); }
+    try { console.log(JSON.stringify(store.apply(command, () => store.mutate(command)))); }
     finally { store.close(); }
   `
   const result = await Promise.all(['a', 'b'].map(async id => {
     const item = f.command(id, { operation: 'create', configurationRevision: 3, requestId: id })
     item.actor = { ...item.actor, handle: `term_${id}`, runId: `run_${id}` }
-    const child = await run(process.execPath, ['--input-type=module', '-e', script, path, JSON.stringify(item), JSON.stringify(f.config()), JSON.stringify(f.scope)])
+    const child = await run(process.execPath, ['--input-type=module', '-e', script, path, JSON.stringify(item), JSON.stringify(f.scope)])
     return JSON.parse(child.stdout) as PluginResult<HostReceipt>
   }))
   assert.equal(result.filter(row => row.ok).length, 1)
@@ -413,7 +419,7 @@ test('closed legacy ownership is never rewritten and a new Run owns only its own
   const store = new MeetingStore(sqlite, filename, f.scope)
   const use = (id: string, action: HostAction, actor = f.actor) => {
     const cmd = { ...f.command(id, action), actor }
-    return store.apply(cmd, () => store.mutate(cmd, f.config()))
+    return store.apply(cmd, () => store.mutate(cmd))
   }
   const db = new sqlite.DatabaseSync(filename)
   const next = { ...f.actor, handle: 'term_new-host', runId: 'run_new', incarnationId: 'instance-next' }

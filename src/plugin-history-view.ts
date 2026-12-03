@@ -113,11 +113,18 @@ export interface HistoryTopBarInput {
   readonly hasMoreHistory: boolean;
   readonly drawerOpen: boolean;
   readonly closedAt: number | null;
+  readonly canOpenDecisionPackage?: boolean;
 }
 
 export function renderHistoryTopBar(input: HistoryTopBarInput): string {
   const closedText = formatClosedAtTime(input.closedAt);
   const countText = input.hasMoreHistory ? `${input.historyCount}+` : String(input.historyCount);
+  const decisionPackageBtnHtml =
+    input.canOpenDecisionPackage === true && input.closedAt !== null
+      ? `<button type="button" class="orca-btn orca-btn-solid is-compact" data-action="open-decision-package">
+          ${renderIcon('package')}<span>完整决策包</span>
+        </button>`
+      : '';
   const listToggleHtml =
     input.historyCount > 0
       ? `<button type="button" class="orca-btn orca-btn-outline is-compact" data-action="toggle-history-drawer" aria-expanded="${String(
@@ -128,7 +135,9 @@ export function renderHistoryTopBar(input: HistoryTopBarInput): string {
       : '';
 
   const returnBtnHtml = input.hasActiveMeeting
-    ? `<button type="button" class="orca-btn orca-btn-solid is-compact" data-action="return-to-current">
+    ? `<button type="button" class="orca-btn ${
+        decisionPackageBtnHtml ? 'orca-btn-outline' : 'orca-btn-solid'
+      } is-compact" data-action="return-to-current">
         ${renderIcon('undo')}<span>返回当前会议</span>
       </button>`
     : `<button type="button" class="orca-btn orca-btn-outline is-compact" data-action="return-to-setup">
@@ -141,6 +150,7 @@ export function renderHistoryTopBar(input: HistoryTopBarInput): string {
       ${closedText ? `<span class="history-closed-time">结束于 ${escapeHtml(closedText)}</span>` : ''}
     </div>
     <div class="history-topbar-actions">
+      ${decisionPackageBtnHtml}
       ${listToggleHtml}
       ${returnBtnHtml}
     </div>

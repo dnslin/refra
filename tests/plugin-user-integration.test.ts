@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { planUserInstallation, applyUserInstallation, removeUserInstallation } from '../src/plugin/user-integration.ts'
+import { planUserInstallation, planUserRemoval, applyUserInstallation, removeUserInstallation } from '../src/plugin/user-integration.ts'
 import type { InstallationInput } from '../src/plugin/user-integration.ts'
 import { resolveSkillEntry, readLocalInstance } from '../src/plugin/skill-entry.ts'
 import { readApplicationRuntime } from '../src/plugin/application-runtime.ts'
@@ -30,13 +31,10 @@ async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'refra-install-')))
   const home = join(root, 'home'), project = join(root, 'project-A'), other = join(root, 'project-B')
   await Promise.all([mkdir(home), mkdir(project), mkdir(other)])
-  const records = new Map<string, unknown>()
-  let writes = 0
-  const store = { async get(key: string) { return records.get(key) ?? null }, async set(key: string, value: unknown) { writes++; records.set(key, structuredClone(value)) } }
-  const input: InstallationInput = { home, projects: { roots: [project], truncated: false }, workspaces: { roots: [other], truncated: false }, store,
+  const input: InstallationInput = { home, projects: { roots: [project], truncated: false }, workspaces: { roots: [other], truncated: false },
     queryStatus: async () => status(), resources: { clientCommand: [process.execPath, join(repo, 'src/plugin/host-cli.ts')], entryCommand: [process.execPath, join(repo, 'src/plugin/skill-client.ts')] } }
   t.after(async () => { await chmod(project, 0o700); await rm(root, { recursive: true, force: true }) })
-  return { root, home, project, other, records, store, input, writes: () => writes }
+  return { root, home, project, other, input }
 }
 
 test('shared-only plan is read-only and owns exactly two targets and six files', async t => {
@@ -60,7 +58,6 @@ test('shared-only plan is read-only and owns exactly two targets and six files',
     join(f.home, '.local/state/orca-refra/.refra-preserved-*'), join(f.home, '.agents/skills/refra/.refra-preserved-*')])
   assert.ok(plan.directories.includes(join(f.home, '.agents', 'skills', 'refra')))
   assert.deepEqual(await tree(f.root), before)
-  assert.equal(f.writes(), 0)
   await assert.rejects(applyUserInstallation(plan, { approved: false }), /批准/)
   assert.deepEqual(await tree(f.root), before)
 })
@@ -77,7 +74,6 @@ test('shared-only plan never probes Agent-specific symlink roots', async t => {
   assert.deepEqual(plan.conflicts, [])
   assert.equal(plan.changes.length, 6)
   assert.deepEqual(await tree(f.home), before)
-  assert.equal(f.writes(), 0)
 })
 
 test('policy rejects missing HOME, incomplete lists and every registered project overlap including aliases', async t => {
@@ -100,7 +96,6 @@ test('policy rejects missing HOME, incomplete lists and every registered project
   await mkdir(join(f.home, '.agents'))
   await symlink(f.other, join(f.home, '.agents', 'skills'))
   await assert.rejects(planUserInstallation(f.input), /项目|工作区/)
-  assert.equal(f.writes(), 0)
 })
 
 test('foreign application roots and same-name skills without a marker are conflicts, never adopted', async t => {
@@ -119,7 +114,6 @@ test('foreign application roots and same-name skills without a marker are confli
   await writeFile(join(app, 'notes'), 'not owned')
   plan = await planUserInstallation(f.input)
   assert.ok(plan.conflicts.some(message => message.includes(app)))
-  assert.equal(f.writes(), 0)
 })
 
 test('install, repeat, upgrade, edited conflict and explicit remove preserve users and all history', async t => {
@@ -134,7 +128,6 @@ test('install, repeat, upgrade, edited conflict and explicit remove preserve use
   const plan = await planUserInstallation(f.input)
   const installed = await applyUserInstallation(plan, { approved: true })
   assert.deepEqual(await readApplicationRuntime(installed.runtime.metadataPath), installed.runtime)
-  assert.equal(f.writes(), 1)
   assert.equal(installed.changed.length, 6)
   assert.deepEqual(await Promise.all(agentRoots.map(tree)), agentBefore)
   const original = await tree(f.home)
@@ -171,13 +164,13 @@ test('install, repeat, upgrade, edited conflict and explicit remove preserve use
   const dirty = await planUserInstallation(f.input)
   assert.ok(dirty.conflicts.some(message => message.includes('SKILL.md')))
   await assert.rejects(applyUserInstallation(dirty, { approved: true }), /冲突/)
-  const removed = await removeUserInstallation(dirty, { approved: true })
+  const removed = await removeUserInstallation(await planUserRemoval(f.input), { approved: true })
   assert.ok(removed.preserved.includes(join(skill, 'SKILL.md')))
   assert.equal(await readFile(join(skill, 'SKILL.md'), 'utf8'), 'user edited skill')
   assert.equal(await readFile(join(skill, 'notes.txt'), 'utf8'), 'user notes')
   assert.deepEqual(await readFile(history), beforeHistory)
-  await assert.rejects(readFile(installed.runtime.metadataPath), { code: 'ENOENT' })
-  assert.equal(f.writes(), 1)
+  assert.deepEqual(await readApplicationRuntime(installed.runtime.metadataPath), installed.runtime)
+  assert.ok(removed.preserved.includes(installed.runtime.metadataPath))
   assert.deepEqual(await Promise.all(agentRoots.map(tree)), agentBefore)
 })
 
@@ -193,25 +186,62 @@ test('a fresh caller status is required and a second instance never wins by mtim
   await assert.rejects(resolveSkillEntry(entry, async () => status('runtime-B')), /实例/)
   await assert.rejects(readLocalInstance(async () => ({ verified: true, runtimeId: 'runtime-A' })), /status/)
   await assert.rejects(readLocalInstance(async () => ({ ...status(), _meta: { runtimeId: 'runtime-B' } })), /status|实例/)
-  await removeUserInstallation(first, { approved: true })
+  await removeUserInstallation(await planUserRemoval(f.input), { approved: true })
   const restarted = await planUserInstallation({ ...f.input, queryStatus: async () => status('runtime-B') })
   assert.deepEqual(restarted.identity, first.identity)
   await applyUserInstallation(restarted, { approved: true })
   assert.equal((await resolveSkillEntry(entry, async () => status('runtime-B'))).runtimeId, 'runtime-B')
 })
 
-test('corrupt storage and unknown identity writes never reset or publish a ready entry', async t => {
+test('corrupt application identity never resets and interrupted publication can reuse the committed identity', async t => {
   const f = await fixture(t)
   const plan = await planUserInstallation(f.input)
-  f.records.set('refra.bootstrap.identity.v1', { version: 1, installationId: 'broken' })
-  await assert.rejects(planUserInstallation(f.input), /身份|损坏/)
-  f.records.clear()
-  const unknown = { ...f.input, store: { get: f.store.get, async set() { throw new Error('storage outcome unknown') } } }
-  const pending = await planUserInstallation(unknown)
-  await assert.rejects(applyUserInstallation(pending, { approved: true }), /unknown|持久/)
+  assert.equal(plan.persistedIdentity, false)
   await assert.rejects(readFile(plan.runtime.metadataPath), { code: 'ENOENT' })
-  assert.equal(f.records.size, 0)
-  assert.ok((await planUserInstallation(unknown)).conflicts.some(message => /占用|中断/.test(message)))
+  const skill = join(f.home, '.agents/skills/refra')
+  const claim = join(plan.runtime.installationRoot, '.refra-installing')
+  f.input.queryStatus = async () => {
+    if (existsSync(claim)) await chmod(skill, 0o500)
+    return status()
+  }
+  await assert.rejects(applyUserInstallation(plan, { approved: true }), { code: 'EACCES' })
+  assert.deepEqual(await readApplicationRuntime(plan.runtime.metadataPath), plan.runtime)
+  await assert.rejects(readFile(claim), { code: 'ENOENT' })
+  await chmod(skill, 0o700)
+  f.input.queryStatus = async () => status()
+  const retry = await planUserInstallation(f.input)
+  assert.deepEqual(retry.conflicts, [])
+  assert.deepEqual(retry.identity, plan.identity)
+  assert.deepEqual((await applyUserInstallation(retry, { approved: true })).runtime, plan.runtime)
+  const bytes = await readFile(plan.runtime.metadataPath)
+  await writeFile(plan.runtime.metadataPath, '{broken identity')
+  const corrupt = await tree(f.home)
+  await assert.rejects(planUserInstallation(f.input), /JSON|json|position|property/)
+  assert.deepEqual(await tree(f.home), corrupt)
+  await writeFile(plan.runtime.metadataPath, bytes)
+  assert.deepEqual((await planUserInstallation(f.input)).identity, plan.identity)
+})
+
+test('corrupt identity removal plans cannot enable the application or delete modified identity and history', async t => {
+  const f = await fixture(t)
+  const { runtime } = await applyUserInstallation(await planUserInstallation(f.input), { approved: true })
+  const history = join(runtime.installationRoot, 'installations/history.sqlite')
+  await mkdir(join(runtime.installationRoot, 'installations'))
+  await writeFile(history, 'retained history')
+  await writeFile(runtime.metadataPath, '{invalid identity')
+  const before = await tree(f.home)
+  const plan = await planUserRemoval(f.input)
+  assert.deepEqual(plan.removalConflicts, [])
+  assert.deepEqual(plan.changes.map(file => file.path).sort(), [join(runtime.installationRoot, 'entry.json'),
+    join(f.home, '.agents/skills/refra/SKILL.md'), join(f.home, '.agents/skills/refra/install.json')].sort())
+  await assert.rejects(applyUserInstallation(plan, { approved: true }), /移除计划/)
+  await assert.rejects(planUserInstallation(f.input), SyntaxError)
+  assert.deepEqual(await tree(f.home), before)
+  const removed = await removeUserInstallation(plan, { approved: true })
+  assert.ok(removed.removed.includes(join(f.home, '.agents/skills/refra/SKILL.md')))
+  assert.equal(await readFile(runtime.metadataPath, 'utf8'), '{invalid identity')
+  assert.equal(await readFile(history, 'utf8'), 'retained history')
+  await assert.rejects(readApplicationRuntime(runtime.metadataPath), SyntaxError)
 })
 
 test('apply rejects new foreign files and touched owned files after approval without overwriting them', async t => {
@@ -263,16 +293,31 @@ test('generated metadata resolves and runs NI-04 help with the business project 
   assert.deepEqual(result.route.clientArgv.slice(-2), [join(repo, 'src/plugin/host-cli.ts'), '--application'])
 })
 
-test('another store cannot take over the shared component, and a foreign root cannot be removed', async t => {
+test('approved reinstall reuses the application identity while a foreign root still cannot be removed', async t => {
   const f = await fixture(t)
   const plan = await planUserInstallation(f.input)
   await applyUserInstallation(plan, { approved: true })
+  const history = join(plan.runtime.installationRoot, 'installations/history.sqlite')
+  await mkdir(join(plan.runtime.installationRoot, 'installations'))
+  await writeFile(history, 'retained complete history')
   const before = await tree(f.home)
-  const foreign = await planUserInstallation({ ...f.input, store: { async get() { return null }, async set() { throw new Error('Must not write a second identity') } } })
-  assert.ok(foreign.conflicts.some(message => /另一个组件身份/.test(message)))
-  await assert.rejects(applyUserInstallation(foreign, { approved: true }), /冲突/)
-  await assert.rejects(removeUserInstallation(foreign, { approved: true }), /owned/)
+  const reinstalled = await planUserInstallation({ ...f.input, resources: { ...f.input.resources,
+    clientCommand: [process.execPath, '--trace-warnings', join(repo, 'src/plugin/host-cli.ts')] } })
+  assert.deepEqual(reinstalled.conflicts, [])
+  assert.deepEqual(reinstalled.runtime, plan.runtime)
   assert.deepEqual(await tree(f.home), before)
+  await assert.rejects(applyUserInstallation(reinstalled, { approved: false }), /批准/)
+  assert.deepEqual(await tree(f.home), before)
+  await applyUserInstallation(reinstalled, { approved: true })
+  assert.deepEqual((await resolveSkillEntry(join(plan.runtime.installationRoot, 'entry.json'), async () => status())).clientArgv,
+    [...reinstalled.input.resources.clientCommand, '--application'])
+  assert.equal(await readFile(history, 'utf8'), 'retained complete history')
+  assert.deepEqual((await applyUserInstallation(reinstalled, { approved: true })).changed, [])
+  const fresh = await fixture(t)
+  const foreignPlan = await planUserInstallation(fresh.input)
+  const untouched = await tree(fresh.home)
+  await assert.rejects(removeUserInstallation(foreignPlan, { approved: true }), /owned/)
+  assert.deepEqual(await tree(fresh.home), untouched)
 })
 
 test('approved package argv cannot be changed after planning, and metadata cannot cache caller identity', async t => {
@@ -286,4 +331,31 @@ test('approved package argv cannot be changed after planning, and metadata canno
   const metadata = JSON.parse(await readFile(entry, 'utf8'))
   await writeFile(entry, JSON.stringify({ ...metadata, terminalId: 'term_must-not-cache', projectId: 'not-a-current-caller' }))
   await assert.rejects(resolveSkillEntry(entry, async () => { throw new Error('Malformed entry must not query status') }), /元数据|身份/)
+})
+
+test('a retained application identity can recreate missing generated entries without adopting foreign files or changing history', async t => {
+  const f = await fixture(t)
+  const initial = await planUserInstallation(f.input)
+  const { runtime } = await applyUserInstallation(initial, { approved: true })
+  const data = join(runtime.installationRoot, 'installations')
+  await mkdir(data)
+  const history = join(data, 'history.sqlite')
+  await writeFile(history, 'all retained application history')
+  const identity = await readFile(runtime.metadataPath)
+  await rm(join(runtime.installationRoot, 'entry.json'))
+  await rm(join(runtime.installationRoot, '.refra-owner.json'))
+  const next = await planUserInstallation(f.input)
+  assert.deepEqual(next.conflicts, [])
+  assert.deepEqual(next.runtime, runtime)
+  await applyUserInstallation(next, { approved: true })
+  assert.deepEqual(await readFile(runtime.metadataPath), identity)
+  assert.equal(await readFile(history, 'utf8'), 'all retained application history')
+  assert.equal((await resolveSkillEntry(join(runtime.installationRoot, 'entry.json'), async () => status())).contextPath, runtime.metadataPath)
+  await rm(join(runtime.installationRoot, '.refra-owner.json'))
+  await writeFile(join(runtime.installationRoot, 'entry.json'), 'a truly foreign replacement')
+  const foreign = await planUserInstallation(f.input)
+  assert.ok(foreign.conflicts.some(message => message.includes('entry.json')))
+  await assert.rejects(applyUserInstallation(foreign, { approved: true }), /冲突/)
+  assert.equal(await readFile(join(runtime.installationRoot, 'entry.json'), 'utf8'), 'a truly foreign replacement')
+  assert.deepEqual(await readdir(f.project), [])
 })

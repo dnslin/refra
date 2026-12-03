@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { ConfigurationSnapshot, HostReceipt, PanelSnapshot, PluginResult, ProposalWork, StatementQuery, StatementsQuery } from '../shared/plugin-contract.ts'
+import type { HostReceipt, PanelSnapshot, PluginResult, PreparationConfiguration, ProposalWork, StatementQuery, StatementsQuery } from '../shared/plugin-contract.ts'
+import type { DecisionPackageResult } from '../shared/plugin-contract.ts'
 import type { FollowupCapability, FollowupListQuery, FollowupReadQuery, FollowupSubmit, FollowupTarget, MeetingHistoryListQuery, PluginFailureCode } from '../shared/plugin-contract.ts'
 import type { HostIdentity, OrcaQuery } from './host-identity.ts'
 import { hasRun, repositorySelector, verifyHost, verifyLocalHost, verifyRecoveryCaller, verifyRecoveryClosure } from './host-identity.ts'
@@ -18,6 +19,7 @@ import type { ReminderBridge } from './reminder-bridge.ts'
 import { validQuestion } from './followups.ts'
 import { applicationDirectories } from './application-runtime.ts'
 import type { ApplicationRuntime } from './application-runtime.ts'
+import { collectDecisionPackage } from './decision-package.ts'
 
 export type KnownWorkspace = { id: string; projectId?: string | null; hostId: string | null; path: string }
 export type KnownProject = { id: string; hostId: string | null; path: string; kind: 'git' | 'folder' }
@@ -30,7 +32,6 @@ type ServiceOptions = {
   agents?: () => Promise<ReadonlySet<string>>
   reminderAvailability?: (scope: ProjectScope) => Promise<'permission_required' | 'reminder_unavailable' | undefined>
   reminderBridge?: ReminderBridge
-  configuration: (scope: ProjectScope) => Promise<ConfigurationSnapshot>
   changed: (projectId: string) => void
   report: (operation: string, error: unknown) => void
 }
@@ -88,10 +89,10 @@ export async function assertApplicationIdle(application: ApplicationRuntime, sql
 
 export function createHostService(options: ServiceOptions) {
   if (!options.application) throw new Error('缺少应用上下文；不会读取项目会议库。')
-  const directories = (scope: ProjectScope) => {
+  const directories = (scope: ProjectScope, create = false) => {
     const projectId = repositorySelector(scope.projectId)
     if (!projectId) throw new Error('应用项目身份无效。')
-    return applicationDirectories(options.application, { ...scope, projectId })
+    return applicationDirectories(options.application, { ...scope, projectId }, create)
   }
   async function openStore(scope: ProjectScope) {
     const dirs = await directories(scope)
@@ -103,6 +104,19 @@ export function createHostService(options: ServiceOptions) {
     }
     return new MeetingStore(options.sqlite, filename, scope, true)
   }
+  async function readConfiguration(scope: ProjectScope) {
+    if (!options.sqlite) throw new Error('当前 Orca Worker 无法读取准备配置 SQLite。')
+    const store = await openStore(scope)
+    if (!store) return { revision: 0, configuration: null }
+    try { return store.readConfiguration() } finally { store.close() }
+  }
+  async function saveConfiguration(scope: ProjectScope, expectedRevision: number, configuration: PreparationConfiguration) {
+    if (!options.sqlite) return failure('sqlite_unavailable', '当前 Orca Worker 无法保存准备配置 SQLite。')
+    const dirs = await directories(scope, true)
+    if (!dirs) throw new Error('无法初始化应用准备配置目录。')
+    const store = new MeetingStore(options.sqlite, await regularDatabase(dirs.state), scope)
+    try { return store.saveConfiguration(expectedRevision, configuration) } finally { store.close() }
+  }
   async function history(scope: ProjectScope, meetingId: string, roundId?: string) {
     const store = await openStore(scope)
     if (!store) return failure('meeting_not_found', '找不到此会议。')
@@ -110,6 +124,19 @@ export function createHostService(options: ServiceOptions) {
       const meeting = store.meeting(meetingId, roundId)
       return meeting ? success(store.visible(meeting)) : failure('meeting_not_found', '找不到此会议。')
     } finally { store.close() }
+  }
+  async function readDecisionPackage(scope: ProjectScope, meetingId: string): Promise<PluginResult<DecisionPackageResult>> {
+    if (!options.sqlite) return failure('sqlite_unavailable', '当前 Orca Worker 无法读取 SQLite。')
+    let store: MeetingStore | null = null
+    try {
+      store = await openStore(scope)
+      if (!store) return failure('meeting_not_found', `找不到会议 ${meetingId}。`)
+      return collectDecisionPackage(store, meetingId)
+    } catch (error) {
+      options.report(`读取会议 ${meetingId} 的完整决策包失败`, error)
+      const detail = error instanceof Error ? error.message : String(error)
+      return failure('storage_unavailable', `读取会议 ${meetingId} 的完整决策包失败：${detail}`)
+    } finally { store?.close() }
   }
   async function listHistory(scope: ProjectScope, { before }: MeetingHistoryListQuery) {
     if (!options.sqlite) return failure('sqlite_unavailable', '当前 Orca Worker 无法读取 SQLite。')
@@ -289,14 +316,6 @@ export function createHostService(options: ServiceOptions) {
           })
         } else {
           const verification = await (hasRun(actor) ? verifyHost(actor, options.query) : verifyLocalHost(actor, options.query))
-          let configuration: ConfigurationSnapshot | undefined
-          let configurationFailed = false
-          if (verification === 'bound' && ['create', 'prepare-create', 'configuration'].includes(command.action.operation)) {
-            try { configuration = await options.configuration(scope) } catch (error) {
-              options.report('读取待确认配置失败', error)
-              configurationFailed = true
-            }
-          }
           const evidence: RoundEvidence = {}
           const { action } = command
           if (verification === 'bound' && hasRun(actor) && 'meetingId' in action && store.owns(action.meetingId, actor)) {
@@ -312,9 +331,8 @@ export function createHostService(options: ServiceOptions) {
           result = store.apply(command, () => {
             if (!fresh()) return expired
             if (verification !== 'bound') return failure(verification === 'expired' ? 'host_binding_expired' : 'host_binding_unverified', '无法确认原主持终端和 Run。')
-            if (configurationFailed) return failure('storage_unavailable', '无法读取已保存配置；未更改会议。')
             proceeded = true
-            return store.mutate(command, configuration, evidence)
+            return store.mutate(command, evidence)
           })
         }
         let grant: ProposalWork | undefined
@@ -381,6 +399,6 @@ export function createHostService(options: ServiceOptions) {
     }
   }
 
-  return { view, history, listHistory, statements, statement, consume,
+  return { readConfiguration, saveConfiguration, view, history, listHistory, readDecisionPackage, statements, statement, consume,
     listFollowups, readFollowup, followupCapability, submitFollowup, notifyFollowups }
 }

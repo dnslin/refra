@@ -1182,6 +1182,282 @@ describe('stable panel editing regions', () => {
     assert.equal(question.disabled, true);
     assert.equal(target.disabled, true);
   });
+
+  it('R5: preserves decision-package raw textarea node, focus, and full/partial selection across panelChanged, active-meeting churn, and diagnostics toggle, and resets on scope/content change', async () => {
+    const closedPkgMeeting = {
+      ...FU05_CLOSED_HISTORY,
+      meetingId: 'mtg-r5-hist-a',
+      closedAt: Date.UTC(2026, 11, 1, 10, 0, 0)
+    };
+    const closedPkgResult = {
+      package: {
+        readAt: 1000,
+        meeting: closedPkgMeeting,
+        rounds: [],
+        statements: [],
+        followups: []
+      },
+      markdown: '# Refra 决策包原文\n第一段测试正文内容。\n第二段补充说明。'
+    };
+    const basePkgState: Readonly<PluginPanelState> = {
+      ...createPluginPanelController(null).getState(),
+      hostStatus: 'ready',
+      configProject: TEST_PROJECT,
+      configRevision: 1,
+      panel: { project: TEST_PROJECT, revision: 1, state: 'empty', binding: 'bound' },
+      viewMode: 'history',
+      selectedHistoryMeetingId: closedPkgMeeting.meetingId,
+      selectedHistoryStatus: 'ready',
+      selectedHistoryDetail: closedPkgMeeting,
+      decisionPackageOpen: true,
+      decisionPackageMeetingId: closedPkgMeeting.meetingId,
+      decisionPackageStatus: 'ready',
+      decisionPackageResult: closedPkgResult,
+      decisionPackageJsonText: JSON.stringify(closedPkgResult.package, null, 2),
+      decisionPackageViewMode: 'raw-md',
+      decisionPackageRawSelected: true
+    };
+
+    const buildRawPanelDom = (
+      owner: { activeElement: EditingElement | null },
+      options: { text: string; diagnostics?: boolean; selectedHint?: boolean }
+    ) => {
+      const children: EditingElement[] = [];
+      if (options.diagnostics) {
+        children.push(new EditingElement(owner, 'section', { id: 'diagnostics-drawer', class: 'diagnostics-drawer' }));
+      }
+      const textarea = new EditingElement(
+        owner,
+        'textarea',
+        { id: 'pkg-raw-textarea', class: 'pkg-raw-textarea', readonly: '' },
+        [],
+        options.text
+      );
+      const footerInfo = new EditingElement(owner, 'span', {
+        class: options.selectedHint ? 'pkg-footer-info is-selected' : 'pkg-footer-info'
+      });
+      const section = new EditingElement(owner, 'section', { class: 'pkg-reader' }, [
+        new EditingElement(owner, 'div', { class: 'reader-topbar' }),
+        new EditingElement(owner, 'div', { class: 'pkg-raw-body' }, [
+          new EditingElement(owner, 'div', { class: 'pkg-raw-hint' }),
+          textarea
+        ]),
+        new EditingElement(owner, 'div', { class: 'pkg-footer-wrap' }, [
+          new EditingElement(owner, 'div', { class: 'pkg-footer' }, [footerInfo])
+        ])
+      ]);
+      children.push(section);
+      return new EditingElement(owner, 'div', { id: 'panel-body' }, children);
+    };
+
+    // 1. Same project/history/format/content: full selection AND partial selection survive panelChanged, active meeting change, and diagnostics toggle
+    for (const selection of [
+      { name: 'full', start: 0, end: closedPkgResult.markdown.length, rawSelected: true },
+      { name: 'partial', start: 4, end: 14, rawSelected: false }
+    ]) {
+      const owner: { activeElement: EditingElement | null } = { activeElement: null };
+      const container = new EditingElement(owner, 'div', { id: 'panel-body' });
+      container.connectedRoot = true;
+      const st0: Readonly<PluginPanelState> = { ...basePkgState, decisionPackageRawSelected: selection.rawSelected };
+      let scope = updatePanelEditingRegion(
+        container as unknown as Element,
+        buildRawPanelDom(owner, { text: closedPkgResult.markdown, selectedHint: selection.rawSelected }) as unknown as Element,
+        st0
+      );
+      const ta = container.querySelector('#pkg-raw-textarea')!;
+      ta.selectionStart = selection.start;
+      ta.selectionEnd = selection.end;
+      owner.activeElement = ta;
+
+      // (a) Same-project panelChanged refresh with unrelated active meeting starting/changing
+      const stWithActiveMeeting: Readonly<PluginPanelState> = {
+        ...st0,
+        panel: makeActiveMeeting({ meetingId: 'mtg-unrelated-active-1' })
+      };
+      scope = updatePanelEditingRegion(
+        container as unknown as Element,
+        buildRawPanelDom(owner, { text: closedPkgResult.markdown, selectedHint: selection.rawSelected }) as unknown as Element,
+        stWithActiveMeeting,
+        scope
+      );
+      assert.equal(ta.isConnected, true, `${selection.name}: textarea must remain connected after unrelated active meeting change`);
+      assert.equal(container.querySelector('#pkg-raw-textarea'), ta);
+      assert.equal(owner.activeElement, ta);
+      assert.deepEqual([ta.selectionStart, ta.selectionEnd], [selection.start, selection.end]);
+      assert.equal(ta.valueAssignments, 0);
+
+      // (b) Diagnostics drawer opens and closes -> sibling added/removed without detaching textarea
+      const stDiagOpen: Readonly<PluginPanelState> = { ...stWithActiveMeeting, diagnosticsOpen: true };
+      scope = updatePanelEditingRegion(
+        container as unknown as Element,
+        buildRawPanelDom(owner, { text: closedPkgResult.markdown, diagnostics: true, selectedHint: selection.rawSelected }) as unknown as Element,
+        stDiagOpen,
+        scope
+      );
+      assert.ok(container.querySelector('#diagnostics-drawer'));
+      assert.equal(ta.isConnected, true, `${selection.name}: textarea must stay connected when diagnostics opens`);
+      assert.equal(owner.activeElement, ta);
+      assert.deepEqual([ta.selectionStart, ta.selectionEnd], [selection.start, selection.end]);
+      assert.equal(ta.valueAssignments, 0);
+
+      scope = updatePanelEditingRegion(
+        container as unknown as Element,
+        buildRawPanelDom(owner, { text: closedPkgResult.markdown, diagnostics: false, selectedHint: selection.rawSelected }) as unknown as Element,
+        stWithActiveMeeting,
+        scope
+      );
+      assert.equal(container.querySelector('#diagnostics-drawer'), null);
+      assert.equal(ta.isConnected, true, `${selection.name}: textarea must stay connected when diagnostics closes`);
+      assert.equal(owner.activeElement, ta);
+      assert.deepEqual([ta.selectionStart, ta.selectionEnd], [selection.start, selection.end]);
+      assert.equal(ta.valueAssignments, 0);
+    }
+
+    // 2. Boundary changes MUST replace the textarea node and clear focus/selection instead of preserving stale controls
+    const boundaryCases: Array<{
+      label: string;
+      nextState: Readonly<PluginPanelState>;
+      nextText: string;
+    }> = [
+      {
+        label: 'format switch raw-md -> raw-json',
+        nextState: { ...basePkgState, decisionPackageViewMode: 'raw-json', decisionPackageRawSelected: false },
+        nextText: basePkgState.decisionPackageJsonText
+      },
+      {
+        label: 'history meeting switch',
+        nextState: {
+          ...basePkgState,
+          selectedHistoryMeetingId: 'mtg-r5-hist-b',
+          decisionPackageMeetingId: 'mtg-r5-hist-b',
+          decisionPackageResult: {
+            ...closedPkgResult,
+            package: {
+              ...closedPkgResult.package,
+              meeting: { ...closedPkgMeeting, meetingId: 'mtg-r5-hist-b' }
+            }
+          },
+          decisionPackageRawSelected: false
+        },
+        nextText: closedPkgResult.markdown
+      },
+      {
+        label: 'project switch',
+        nextState: {
+          ...basePkgState,
+          configProject: { ...TEST_PROJECT, projectId: 'other-project-r5' },
+          decisionPackageRawSelected: false
+        },
+        nextText: closedPkgResult.markdown
+      },
+      {
+        label: 'new read result (readAt changed)',
+        nextState: {
+          ...basePkgState,
+          decisionPackageResult: {
+            ...closedPkgResult,
+            package: { ...closedPkgResult.package, readAt: 2000 }
+          },
+          decisionPackageRawSelected: false
+        },
+        nextText: closedPkgResult.markdown
+      },
+      {
+        label: 'content text changed even with same readAt',
+        nextState: { ...basePkgState, decisionPackageRawSelected: false },
+        nextText: '# Refra 决策包原文\n内容已变化。'
+      }
+    ];
+
+    for (const bc of boundaryCases) {
+      const owner: { activeElement: EditingElement | null } = { activeElement: null };
+      const container = new EditingElement(owner, 'div', { id: 'panel-body' });
+      container.connectedRoot = true;
+      const scope = updatePanelEditingRegion(
+        container as unknown as Element,
+        buildRawPanelDom(owner, { text: closedPkgResult.markdown, selectedHint: true }) as unknown as Element,
+        basePkgState
+      );
+      const oldTa = container.querySelector('#pkg-raw-textarea')!;
+      oldTa.selectionStart = 0;
+      oldTa.selectionEnd = oldTa.value.length;
+      owner.activeElement = oldTa;
+
+      updatePanelEditingRegion(
+        container as unknown as Element,
+        buildRawPanelDom(owner, { text: bc.nextText, selectedHint: false }) as unknown as Element,
+        bc.nextState,
+        scope
+      );
+      assert.equal(oldTa.isConnected, false, `Expected old textarea detached on ${bc.label}`);
+      assert.equal(owner.activeElement, null, `Expected activeElement cleared on ${bc.label}`);
+      const nextTa = container.querySelector('#pkg-raw-textarea')!;
+      assert.notEqual(nextTa, oldTa, `Expected fresh textarea on ${bc.label}`);
+      assert.equal(nextTa.value, bc.nextText);
+    }
+
+    // 3. Controller integration: unrelated active meeting starting/closing via panelChanged keeps historical raw view open & hint accurate,
+    // while explicit reload resets decisionPackageRawSelected
+    let currentPanel: PanelSnapshot = { project: TEST_PROJECT, revision: 1, state: 'empty', binding: 'bound' };
+    let pkgReadAt = 1000;
+    const env = createQaBridge({
+      panel: currentPanel,
+      historyItems: [
+        {
+          meetingId: closedPkgMeeting.meetingId,
+          closedAt: closedPkgMeeting.closedAt,
+          topic: closedPkgMeeting.topic,
+          seatCount: 2,
+          outcome: null
+        }
+      ],
+      readMeeting: () => ({ contractVersion, ok: true, value: closedPkgMeeting })
+    });
+    const origRequest = env.bridge.plugin.request.bind(env.bridge.plugin);
+    env.bridge.plugin.request = async (name, input) => {
+      if (name === pluginRequests.readPanel) {
+        return { contractVersion, ok: true, value: currentPanel };
+      }
+      if (name === pluginRequests.readDecisionPackage) {
+        return {
+          contractVersion,
+          ok: true,
+          value: {
+            package: { ...closedPkgResult.package, readAt: pkgReadAt },
+            markdown: `# Snapshot ${pkgReadAt}\n原文`
+          }
+        };
+      }
+      return origRequest(name, input);
+    };
+    const controller = createPluginPanelController(env.bridge);
+    await controller.load();
+    await controller.openDecisionPackage();
+    controller.setDecisionPackageViewMode('raw-md');
+    controller.setDecisionPackageRawSelected(true);
+
+    // Unrelated active meeting starts in background -> panelChanged MUST NOT close historical raw package
+    currentPanel = makeActiveMeeting({ meetingId: 'mtg-bg-started' });
+    await controller.handlePanelChanged({ projectId: TEST_PROJECT.projectId });
+    assert.equal(controller.getState().viewMode, 'history');
+    assert.equal(controller.getState().decisionPackageOpen, true);
+    assert.equal(controller.getState().decisionPackageViewMode, 'raw-md');
+    assert.equal(controller.getState().decisionPackageRawSelected, true);
+
+    // Unrelated active meeting closes in background -> panelChanged MUST NOT close historical raw package
+    currentPanel = { project: TEST_PROJECT, revision: 2, state: 'empty', binding: 'bound' };
+    await controller.handlePanelChanged({ projectId: TEST_PROJECT.projectId });
+    assert.equal(controller.getState().viewMode, 'history');
+    assert.equal(controller.getState().decisionPackageOpen, true);
+    assert.equal(controller.getState().decisionPackageViewMode, 'raw-md');
+    assert.equal(controller.getState().decisionPackageRawSelected, true);
+
+    // Explicit reload updates package content -> MUST reset decisionPackageRawSelected to false
+    pkgReadAt = 2000;
+    await controller.reload();
+    assert.equal(controller.getState().decisionPackageResult?.package.readAt, 2000);
+    assert.equal(controller.getState().decisionPackageRawSelected, false);
+  });
 });
 
 describe('shared in-flight origin reads', () => {
