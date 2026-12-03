@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -9,14 +9,15 @@ import type { TestContext } from 'node:test'
 import * as integration from '../src/plugin/user-integration.ts'
 import type { InstallationInput } from '../src/plugin/user-integration.ts'
 import { parseOwner, readLocalInstance, resolveSkillEntry } from '../src/plugin/skill-entry.ts'
+import { readApplicationRuntime } from '../src/plugin/application-runtime.ts'
 
 const repo = resolve(import.meta.dirname, '..')
-const key = 'refra.bootstrap.identity.v1'
 const status = (runtimeId = 'runtime-A', pid = 41001) => ({ ok: true, result: { target: { kind: 'local' }, app: { running: true, pid }, runtime: { runtimeId, appVersion: '1.4.277', reachable: true } }, _meta: { runtimeId } })
 type ProcessState = 'running' | 'gone' | 'denied' | 'io-error'
+type FileRow = { path: string; mode: string; mtime: string; sha: string }
 
-async function files(root: string, prefix = ''): Promise<unknown[]> {
-  const rows: unknown[] = []
+async function files(root: string, prefix = ''): Promise<FileRow[]> {
+  const rows: FileRow[] = []
   for (const name of (await readdir(root)).sort()) {
     const path = join(root, name), label = join(prefix, name), info = await lstat(path, { bigint: true })
     if (info.isDirectory()) rows.push(...await files(path, label))
@@ -30,13 +31,12 @@ async function fixture(t: TestContext) {
   const home = join(root, 'home'), project = join(root, 'business')
   await Promise.all([mkdir(home), mkdir(project)])
   t.after(() => rm(root, { recursive: true, force: true }))
-  const records = new Map<string, unknown>(), processes = new Map<number, ProcessState>([[41001, 'running'], [41002, 'running'], [41003, 'running']])
+  const processes = new Map<number, ProcessState>([[41001, 'running'], [41002, 'running'], [41003, 'running']])
   const calls: { pid: number; signal: number; locked: boolean }[] = []
-  let writes = 0, response = status()
+  let response = status()
   let duringProbe: (() => void) | undefined
   const app = join(home, '.local/state/orca-refra'), claim = join(app, '.refra-installing')
   const input: InstallationInput = { home, projects: { roots: [project], truncated: false }, workspaces: { roots: [], truncated: false },
-    store: { async get(name) { return records.get(name) ?? null }, async set(name, value) { writes++; records.set(name, structuredClone(value)) } },
     queryStatus: async () => structuredClone(response),
     signalProcess(pid: number, signal: 0) {
       calls.push({ pid, signal, locked: existsSync(claim) })
@@ -52,22 +52,20 @@ async function fixture(t: TestContext) {
   const history = join(app, 'installations/history.sqlite')
   await mkdir(join(app, 'installations'))
   await writeFile(history, 'fixture historical bytes: never migrate or reset')
-  return { root, home, app, claim, history, input, first, installed, records, processes, calls,
-    writes: () => writes, setStatus: (id: string, pid: number) => { response = status(id, pid) }, onProbe: (callback: () => void) => { duringProbe = callback } }
+  return { root, home, app, claim, history, input, first, installed, processes, calls,
+    setStatus: (id: string, pid: number) => { response = status(id, pid) }, onProbe: (callback: () => void) => { duringProbe = callback } }
 }
 
 test('normal restart preflight accepts a proven exited app and refreshes without remove or user input', async t => {
   const f = await fixture(t)
   const oldContext = await readFile(f.installed.runtime.metadataPath)
-  const oldHistory = await readFile(f.history), identity = structuredClone(f.records.get(key))
+  const oldHistory = await readFile(f.history)
   f.processes.set(41001, 'gone')
   f.setStatus('runtime-B', 41002)
   const plan = await integration.planUserInstallation(f.input)
   assert.deepEqual(plan.conflicts, [], 'ESRCH for the recorded old app PID must permit normal restart planning')
   const restarted = await integration.refreshUserInstallation(f.input)
   assert.deepEqual(restarted.runtime, f.installed.runtime)
-  assert.deepEqual(f.records.get(key), identity)
-  assert.equal(f.writes(), 1)
   assert.deepEqual(await readFile(f.installed.runtime.metadataPath), oldContext)
   assert.deepEqual(await readFile(f.history), oldHistory)
   const entry = join(f.app, 'entry.json')
@@ -90,20 +88,17 @@ test('same runtime worker reload and package upgrade retain IDs and avoid duplic
   const afterUpgrade = await files(f.home)
   assert.deepEqual((await integration.refreshUserInstallation(upgraded)).changed, [])
   assert.deepEqual(await files(f.home), afterUpgrade)
-  assert.equal(f.writes(), 1)
   assert.deepEqual(f.calls, [], 'Same-instance refresh does not need a PID takeover observation')
 })
 
 for (const state of ['running', 'denied', 'io-error'] as const) {
   test(`old PID ${state} refuses automatic restart while preserving metadata and history`, async t => {
     const f = await fixture(t)
-    const before = await files(f.home), identity = structuredClone(f.records.get(key))
+    const before = await files(f.home)
     f.processes.set(41001, state)
     f.setStatus('runtime-B', 41002)
     await assert.rejects(integration.refreshUserInstallation(f.input), /冲突|实例|unknown|存活/)
     assert.deepEqual(await files(f.home), before)
-    assert.deepEqual(f.records.get(key), identity)
-    assert.equal(f.writes(), 1)
   })
 }
 
@@ -133,34 +128,36 @@ test('old process state is rechecked under the existing publication claim', asyn
   assert.ok(f.calls.some(call => call.locked))
   assert.deepEqual(await files(f.home), before)
   assert.equal(existsSync(f.claim), false)
-  assert.equal(f.writes(), 1)
 })
 
-test('identity loss and another namespace never reinitialize IDs during refresh', async t => {
+test('missing or contradictory application identity never reinitializes IDs during refresh', async t => {
   const f = await fixture(t)
   f.processes.set(41001, 'gone')
   f.setStatus('runtime-B', 41002)
   const planned = await integration.planUserInstallation(f.input)
-  const before = await files(f.home)
-  const other = { ...f.input, store: { async get() { return null }, async set() { throw new Error('Must not initialize another namespace') } } }
-  await assert.rejects(integration.refreshUserInstallation(other), /身份|owned|安装|冲突/)
-  f.records.clear()
-  await assert.rejects(integration.applyUserInstallation(planned, { approved: true }), /身份|连续/)
-  assert.equal(f.records.size, 0)
-  assert.deepEqual(await files(f.home), before)
-  assert.equal(f.writes(), 1)
+  const context = await readFile(f.installed.runtime.metadataPath)
+  await rm(f.installed.runtime.metadataPath)
+  const missing = await files(f.home)
+  await assert.rejects(integration.refreshUserInstallation(f.input), /身份|owned|安装|冲突/)
+  await assert.rejects(integration.applyUserInstallation(planned, { approved: true }), /身份|连续|变化/)
+  assert.deepEqual(await files(f.home), missing)
+  await writeFile(f.installed.runtime.metadataPath, JSON.stringify({ ...JSON.parse(context.toString()), installationId: 'another-application' }))
+  const contradictory = await files(f.home)
+  await assert.rejects(integration.refreshUserInstallation(f.input), /身份|owned|安装|冲突/)
+  assert.deepEqual(await files(f.home), contradictory)
+  assert.equal(await readFile(f.history, 'utf8'), 'fixture historical bytes: never migrate or reset')
 })
 
-test('identity lost after the locked observation is not silently restored by bootstrap', async t => {
+test('application identity lost after the locked observation is not silently recreated', async t => {
   const f = await fixture(t)
   f.processes.set(41001, 'gone')
   f.setStatus('runtime-B', 41002)
   const before = await files(f.home)
-  f.onProbe(() => { if (existsSync(f.claim)) f.records.clear() })
-  await assert.rejects(integration.refreshUserInstallation(f.input), /身份|连续/)
-  assert.equal(f.records.size, 0)
-  assert.equal(f.writes(), 1)
-  assert.deepEqual(await files(f.home), before)
+  f.onProbe(() => { if (existsSync(f.claim) && existsSync(f.installed.runtime.metadataPath)) unlinkSync(f.installed.runtime.metadataPath) })
+  await assert.rejects(integration.refreshUserInstallation(f.input), /身份|连续|变化/)
+  assert.equal(existsSync(f.installed.runtime.metadataPath), false)
+  assert.equal(existsSync(f.claim), false)
+  assert.deepEqual(await files(f.home), before.filter(row => row.path !== '.local/state/orca-refra/application.json'))
 })
 
 test('restart never bypasses edited owned files or re-enables removed integration', async t => {
@@ -177,7 +174,6 @@ test('restart never bypasses edited owned files or re-enables removed integratio
   const removal = await integration.planUserInstallation(f.input)
   await integration.removeUserInstallation(removal, { approved: true })
   await assert.rejects(integration.refreshUserInstallation(f.input), /移除|安装|owned/)
-  assert.equal(f.writes(), 1)
 })
 
 test('concurrent restart candidates cannot replace the winning active instance', async t => {
@@ -193,8 +189,7 @@ test('concurrent restart candidates cannot replace the winning active instance',
   const winner = published.runtimeId === 'runtime-B' ? b : c, loser = published.runtimeId === 'runtime-B' ? c : b
   assert.equal((await resolveSkillEntry(entry, winner.queryStatus)).runtimeId, published.runtimeId)
   await assert.rejects(resolveSkillEntry(entry, loser.queryStatus), /实例/)
-  assert.deepEqual(JSON.parse(await readFile(f.installed.runtime.metadataPath, 'utf8')).installationId, f.first.identity.installationId)
-  assert.equal(f.writes(), 1)
+  assert.deepEqual(await readApplicationRuntime(f.installed.runtime.metadataPath), f.installed.runtime)
   assert.equal(await readFile(f.history, 'utf8'), 'fixture historical bytes: never migrate or reset')
 })
 
@@ -217,7 +212,6 @@ test('shared-only automatic refresh ignores newly created Agent-specific roots',
   const before = await files(f.home)
   assert.deepEqual((await integration.refreshUserInstallation(f.input)).changed, [])
   assert.deepEqual(await files(f.home), before)
-  assert.equal(f.writes(), 1)
 })
 
 test('remove revalidates ownership under its single publication claim before changing authorization', async t => {

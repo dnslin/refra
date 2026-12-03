@@ -40,6 +40,17 @@ export async function readApplicationRuntime(filename: string | undefined): Prom
   return { version: 1, installationRoot: value.installationRoot, installationId: value.installationId, profileId: value.profileId, metadataPath: filename }
 }
 
+/** The application data directory owns the installation identity, not a plugin registration's storage. */
+export async function readInstalledApplication(root: string): Promise<ApplicationRuntime | undefined> {
+  let runtime: ApplicationRuntime
+  try { runtime = await readApplicationRuntime(join(root, 'application.json')) } catch (error) {
+    if (isMissing(error)) return undefined
+    throw error
+  }
+  if (runtime.installationRoot !== root) throw new Error(`应用身份记录的 installationRoot 与应用目录不一致：${root}`)
+  return runtime
+}
+
 /** scope is the verified CLI selector identity, never a model-supplied root or id. */
 export async function applicationDirectories(runtime: ApplicationRuntime, scope: Pick<LocalHostIdentity, 'root' | 'projectId' | 'workspaceId'>,
   create = false): Promise<Directories | null> {

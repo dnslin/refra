@@ -32,13 +32,12 @@ async function fixture(t: TestContext) {
   const home = join(root, 'home'), project = join(root, 'project')
   await Promise.all([mkdir(home), mkdir(project)])
   t.after(() => rm(root, { recursive: true, force: true }))
-  const records = new Map<string, unknown>()
   const core = join(root, 'core.mjs'), cli = join(root, 'fixture-orca'), trace = join(root, 'core-calls')
   await writeFile(core, '')
   await writeFile(cli, `#!${process.execPath}\nimport assert from 'node:assert/strict'; import { appendFileSync } from 'node:fs'; assert.deepEqual(process.argv.slice(2), ['status','--environment','local','--json']); appendFileSync(process.env.STATUS_TRACE, 'status\\n'); if (process.env.HANG_STATUS === '1') { setInterval(() => {}, 1000) } else console.log(${JSON.stringify(JSON.stringify(status))});\n`)
   await chmod(cli, 0o700)
   const input: InstallationInput = { home, projects: { roots: [project], truncated: false }, workspaces: { roots: [], truncated: false },
-    store: { async get(key) { return records.get(key) ?? null }, async set(key, value) { records.set(key, structuredClone(value)) } }, queryStatus: async () => status,
+    queryStatus: async () => status,
     resources: { clientCommand: [process.execPath, core], entryCommand: [process.execPath, join(repo, 'src/plugin/skill-client.ts')] } }
   async function run(body: string, hangStatus = false, operationArgs = ['configuration', '--command-id', 'pending-edge-id']): Promise<ClientResult> {
     await writeFile(core, `import assert from 'node:assert/strict'; import { appendFileSync } from 'node:fs'; const expected = ${JSON.stringify(['--application', ...operationArgs])}; assert.deepEqual(process.argv.slice(2, 2 + expected.length), expected); if (process.argv.length !== expected.length + 2) { assert.equal(process.argv.length, expected.length + 4); assert.equal(process.argv.at(-2), '--command-id'); assert.match(process.argv.at(-1), /^[A-Za-z0-9_-]{1,64}$/) } assert.equal(process.env.ORCA_REFRA_CONTEXT, process.env.EXPECTED_CONTEXT); appendFileSync(process.env.CORE_TRACE, 'core\\n');\n${body}\n`)
@@ -54,7 +53,7 @@ async function fixture(t: TestContext) {
       (error, stdout, stderr) => complete({ code: error ? error.code ?? null : 0, signal: error?.signal ?? null, stdout, stderr }))
     })
   }
-  return { root, home, records, input, core, trace, run }
+  return { root, home, input, core, trace, run }
 }
 
 function entryFile(plan: InstallationPlan) {
@@ -68,14 +67,13 @@ for (const [encoding, argument] of [['ASCII', 'x'.repeat(4096)], ['UTF-8', '界'
     test(`metadata oversize ${encoding} ${installed ? 'upgrade' : 'new'} rejects before any writes`, async t => {
       const f = await fixture(t)
       if (installed) await applyUserInstallation(await planUserInstallation(f.input), { approved: true })
-      const before = await tree(f.root), stored = structuredClone([...f.records])
+      const before = await tree(f.root)
       const plan = await planUserInstallation({ ...f.input, resources: { ...f.input.resources,
         clientCommand: [process.execPath, ...Array<string>(20).fill(argument!), f.core] } })
       assert.ok(Buffer.byteLength(entryFile(plan).content, 'utf8') > limit)
       if (encoding === 'UTF-8') assert.ok(entryFile(plan).content.length < limit, 'Character count alone must not decide the limit')
       assert.ok(plan.conflicts.some(message => message.includes('entry.json')), 'The oversize entry must already be a planning conflict')
       await assert.rejects(applyUserInstallation(plan, { approved: true }), /冲突|字节|bytes|KiB/)
-      assert.deepEqual([...f.records], stored)
       assert.deepEqual(await tree(f.root), before)
     })
   }
@@ -97,12 +95,11 @@ for (const marker of ['x', '界']) {
     const entry = join(runtime.installationRoot, 'entry.json')
     assert.equal(Buffer.byteLength((await readOwnedFile(entry))!.text), limit)
     assert.deepEqual((await resolveSkillEntry(entry, async () => status)).clientArgv, [...candidate.resources.clientCommand, '--application'])
-    const before = await tree(f.root), stored = structuredClone([...f.records])
+    const before = await tree(f.root)
     const larger = await planUserInstallation({ ...candidate, resources: { ...candidate.resources, clientCommand: [...prefix, marker + 'x'.repeat(extra + 1), f.core] } })
     assert.equal(Buffer.byteLength(entryFile(larger).content, 'utf8'), limit + 1)
     assert.ok(larger.conflicts.some(message => message.includes('entry.json')))
     await assert.rejects(applyUserInstallation(larger, { approved: true }), /冲突|字节|bytes|KiB/)
-    assert.deepEqual([...f.records], stored)
     assert.deepEqual(await tree(f.root), before)
   })
 }

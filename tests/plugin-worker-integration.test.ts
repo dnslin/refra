@@ -12,6 +12,11 @@ import type { IntegrationPlanView, IntegrationRemoval } from '../src/shared/inte
 import type { IntegrationState, WorkerIntegrationDependencies } from '../src/plugin/worker-integration.ts'
 import { createRefraClient } from '../src/orca-bridge.ts'
 import { createInitialIntegrationState, createIntegrationCoordinator } from '../src/plugin-integration.ts'
+import { applicationDirectories, readApplicationRuntime } from '../src/plugin/application-runtime.ts'
+import { MeetingStore, probeSQLite } from '../src/plugin/meeting-store.ts'
+import { regularDatabase } from '../src/plugin/host-protocol.ts'
+import type { HostCommand } from '../src/plugin/host-protocol.ts'
+import type { HostAction } from '../src/shared/plugin-contract.ts'
 
 const requests = { read: 'refra.integration.read', plan: 'refra.integration.plan', apply: 'refra.integration.apply', remove: 'refra.integration.remove' }
 const authorizationKey = 'refra.integration.authorization.v1'
@@ -37,6 +42,7 @@ async function fixture(t: TestContext) {
   await writeFile(join(pkg, 'refra-SKILL.md'), '---\nname: refra\ndescription: fixture configuration reader\n---\nRead configuration only.\n')
   const handlers = new Map<string, (input: unknown, context: PanelRequestContext) => unknown>()
   const data = new Map<string, unknown>(), writes: string[] = [], logs: string[] = []
+  let currentData = data
   let clock = 1000, focus = 'fixture-workspace'
   const truncated = { workspaces: false, projects: false }
   const roots = [{ id: 'fixture', hostId: 'local' as string | null, kind: 'git', path: project }]
@@ -50,7 +56,7 @@ async function fixture(t: TestContext) {
       if (method === 'statusBar.update') return { ok: true }
       throw new Error(`Unexpected host call ${method}`)
     } },
-    storage: { async get(key: string) { return data.get(key) ?? null }, async set(key: string, value: unknown) { writes.push(key); data.set(key, structuredClone(value)) } },
+    storage: { async get(key: string) { return currentData.get(key) ?? null }, async set(key: string, value: unknown) { writes.push(key); currentData.set(key, structuredClone(value)) } },
     panels: { handle(name: string, callback: (input: unknown, context: PanelRequestContext) => unknown) { handlers.set(name, callback); return { dispose() { handlers.delete(name) } } }, post() {} },
     events: { on() { return { dispose() {} } } }, log(message: string) { logs.push(message) },
   }
@@ -64,6 +70,7 @@ async function fixture(t: TestContext) {
     return await handler(input, { panel: { id: caller, contributionId: 'refra', surface: 'panel' }, signal: new AbortController().signal }) as T
   }
   return { root, home, project, pkg, bin, env, deps, orca, data, writes, logs, handlers, trace, statusFile, publicStatus, start, request,
+    useStorage: (next: Map<string, unknown>) => { currentData = next },
     setTime: (value: number) => { clock = value }, setFocus: (value: string) => { focus = value }, setTruncated: (value: boolean) => { truncated.workspaces = value; truncated.projects = value }, roots, workspaces, truncated }
 }
 
@@ -135,7 +142,7 @@ test('Worker-generated plan applies once, persists authorization and inherits ro
   const context = JSON.parse(await readFile(result.application.metadataPath, 'utf8'))
   assert.equal(context.installationId, result.application.installationId)
   assert.equal(f.data.has(authorizationKey), true)
-  assert.equal(f.writes.filter(key => key === identityKey).length, 1)
+  assert.deepEqual(f.writes, [authorizationKey])
   const empty = await f.request<{value:{project:unknown;revision:number;configuration:unknown}}>('refra.configuration.read')
   assert.equal(empty.value.revision, 0)
   const saved = await f.request<{ok:boolean}>('refra.configuration.save', { project: empty.value.project, expectedRevision: 0, configuration })
@@ -193,7 +200,7 @@ test('authorized reload and package upgrade reuse IDs; remove disables refresh a
   await f.start()
   const first = await install(f)
   assert.ok(first.application)
-  const identity = structuredClone(f.data.get(identityKey))
+  const identity = JSON.parse(await readFile(first.application.metadataPath, 'utf8'))
   const context = await readFile(first.application.metadataPath)
   const before = createHash('sha256').update(await readFile(join(first.application.installationRoot, 'entry.json'))).digest('hex')
   await deactivate()
@@ -201,7 +208,7 @@ test('authorized reload and package upgrade reuse IDs; remove disables refresh a
   const reloaded = await f.request<IntegrationState>(requests.read)
   assert.deepEqual(reloaded.application, first.application)
   assert.equal(createHash('sha256').update(await readFile(join(first.application.installationRoot, 'entry.json'))).digest('hex'), before)
-  assert.equal(f.writes.filter(key => key === identityKey).length, 1)
+  assert.deepEqual(f.writes, [authorizationKey])
   await deactivate()
   const upgraded = join(f.root, 'new-package')
   await cp(f.pkg, upgraded, { recursive: true })
@@ -232,7 +239,7 @@ test('authorized reload and package upgrade reuse IDs; remove disables refresh a
   await assert.rejects(f.request(requests.remove, { planId }), /计划|消费/)
   assert.equal((await f.request<IntegrationState>(requests.read)).state, 'disabled')
   assert.equal(await readFile(skill, 'utf8'), 'user modified skill')
-  assert.deepEqual(f.data.get(identityKey), identity)
+  assert.deepEqual(JSON.parse(await readFile(first.application.metadataPath, 'utf8')), identity)
   assert.ok(context.length > 0)
   await deactivate()
   const trace = await readFile(f.trace, 'utf8')
@@ -367,25 +374,23 @@ test('missing authorization never automatically reinstalls an existing integrati
   await f.start()
   assert.equal((await f.request<IntegrationState>(requests.read)).state, 'approval_required')
   assert.equal(await readFile(f.trace, 'utf8'), trace)
-  assert.equal(f.writes.filter(key => key === identityKey).length, 1)
+  assert.deepEqual(f.writes, [authorizationKey])
 })
 
-test('authorized identity loss stays unavailable and never reconstructs IDs', async t => {
+test('obsolete plugin identity cache does not override the authorized application directory identity', async t => {
   const f = await fixture(t)
   await f.start()
   const installed = await install(f)
   assert.ok(installed.application)
   const context = await readFile(installed.application.metadataPath)
   await deactivate()
-  f.data.delete(identityKey)
-  const trace = await readFile(f.trace, 'utf8')
+  f.data.set(identityKey, { version: 1, installationId: 'discarded-plugin-cache', profileId: 'not-the-application' })
   await f.start()
-  assert.equal((await f.request<IntegrationState>(requests.read)).state, 'unavailable')
-  assert.equal((await f.request<{error:{code:string}}>('refra.configuration.read')).error.code, 'integration_unavailable')
-  assert.equal(await readFile(f.trace, 'utf8'), trace)
+  assert.equal((await f.request<IntegrationState>(requests.read)).state, 'ready')
+  assert.deepEqual((await f.request<IntegrationState>(requests.read)).application, installed.application)
   assert.deepEqual(await readFile(installed.application.metadataPath), context)
-  assert.equal(f.data.has(identityKey), false)
-  assert.equal(f.writes.filter(key => key === identityKey).length, 1)
+  assert.deepEqual(f.writes, [authorizationKey])
+  assert.deepEqual(await readdir(f.project), [])
 })
 
 test('root exclusion accepts a null-host local folder without installing', async t => {
@@ -516,5 +521,140 @@ test('a missing installed context disables the live channel without deleting sto
   assert.equal(panel.error.code, 'integration_unavailable')
   assert.equal((await f.request<IntegrationState>(requests.read)).mode, 'inactive')
   assert.deepEqual([...f.data], stored)
+  assert.deepEqual(await readdir(f.project), [])
+})
+
+async function historicalLedger(project: string, application: NonNullable<IntegrationState['application']>, closed = true) {
+  const sqlite = (await probeSQLite()).sqlite
+  assert.ok(sqlite)
+  const scope = { projectId: 'fixture', workspaceId: 'fixture-workspace', root: project }
+  const dirs = await applicationDirectories(application, { ...scope, projectId: 'repo:fixture' }, true)
+  assert.ok(dirs)
+  const filename = await regularDatabase(dirs.state)
+  const actor = { ...scope, projectId: 'repo:fixture', handle: 'term_reinstall-fixture', incarnationId: 'fixture-original', runId: 'run_reinstall-fixture' }
+  let sequence = 0
+  function apply(action: HostAction) {
+    const command: HostCommand = { protocolVersion: 1, commandId: `reinstall-ledger-${++sequence}`, issuedAt: Date.now(), actor, action,
+      runtime: { installationId: application.installationId, profileId: application.profileId } }
+    const store = new MeetingStore(sqlite!, filename, scope)
+    try {
+      const result = store.apply(command, () => store.mutate(command, { revision: 3,
+        project: { hostId: 'local', projectId: 'fixture', workspaceId: scope.workspaceId, workspaceName: 'Fixture' }, configuration }))
+      assert.ok(result.ok, JSON.stringify(result))
+      return result.value
+    } finally { store.close() }
+  }
+  const meeting = apply({ operation: 'create', configurationRevision: 3, requestId: 'retained-reinstall-meeting' })
+  assert.equal(meeting.state, 'meeting')
+  const close = () => apply({ operation: 'close', meetingId: meeting.meetingId, hostSummary: '保留原会议与配置快照，不重新生成' })
+  if (closed) assert.equal(close().state, 'closed')
+  return { filename, meetingId: meeting.meetingId, close }
+}
+
+test('empty plugin storage and Git/local registrations require fresh approval and keep one application identity and ledger', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const f = await fixture(t)
+  await f.start()
+  const original = await install(f)
+  assert.ok(original.application)
+  const ledger = await historicalLedger(f.project, original.application)
+  const history = await readFile(ledger.filename)
+  const context = await readFile(original.application.metadataPath)
+  const localPackage = join(f.root, 'local-test-package')
+  await cp(f.pkg, localPackage, { recursive: true })
+  for (const pkg of [f.pkg, localPackage, f.pkg]) {
+    await deactivate()
+    const registration = new Map<string, unknown>()
+    f.useStorage(registration)
+    f.deps.workerURL = pathToFileURL(join(pkg, 'worker.mjs')).href
+    const paths: string[] = [original.application.metadataPath, join(original.application.installationRoot, 'entry.json'),
+      join(original.application.installationRoot, '.refra-owner.json'), join(f.home, '.agents/skills/refra/SKILL.md'),
+      join(f.home, '.agents/skills/refra/install.json'), join(f.home, '.agents/skills/refra/.refra-owner.json'), ledger.filename]
+    const bytes: Buffer[] = await Promise.all(paths.map(path => readFile(path)))
+    const trace = await readFile(f.trace)
+    await f.start()
+    assert.equal((await f.request<IntegrationState>(requests.read)).state, 'approval_required')
+    assert.equal(registration.has(authorizationKey), false)
+    assert.equal((await f.request<{ error: { code: string } }>('refra.configuration.read')).error.code, 'integration_required')
+    assert.deepEqual(await readFile(f.trace), trace, 'An unapproved registration must not query or refresh the old entry')
+    const preview = await f.request<IntegrationPlanView>(requests.plan, { operation: 'install' })
+    assert.deepEqual(preview.conflicts, [])
+    assert.deepEqual(await Promise.all(paths.map(path => readFile(path))), bytes, 'Preview must not publish an identity or replace any file')
+    await assert.rejects(f.request(requests.apply, { planId: preview.planId }, 'another-panel'), /caller|计划/)
+    assert.equal(registration.has(authorizationKey), false)
+    assert.deepEqual(await Promise.all(paths.map(path => readFile(path))), bytes)
+    const installed = await install(f)
+    assert.deepEqual(installed.application, original.application)
+    assert.ok(registration.has(authorizationKey))
+    const entry = JSON.parse(await readFile(join(original.application.installationRoot, 'entry.json'), 'utf8'))
+    assert.deepEqual(entry.clientArgv, [process.execPath, join(pkg, 'host-cli.mjs'), '--application'])
+    assert.equal(entry.launcherArgv[1], join(pkg, 'skill-client.mjs'))
+    const archive = await f.request<{ ok: boolean; value: { items: { meetingId: string }[] } }>('refra.history.list')
+    assert.equal(archive.ok, true)
+    assert.deepEqual(archive.value.items.map(item => item.meetingId), [ledger.meetingId])
+    const detail = await f.request<{ ok: boolean; value: { configuration: unknown; hostSummary: string } }>('refra.meeting.read', { meetingId: ledger.meetingId })
+    assert.equal(detail.ok, true)
+    assert.deepEqual(detail.value.configuration, { ...configuration, maxDiscussionRounds: 3 })
+    assert.equal(detail.value.hostSummary, '保留原会议与配置快照，不重新生成')
+    const stable = await Promise.all(paths.map(path => readFile(path)))
+    assert.deepEqual((await install(f)).application, original.application)
+    assert.deepEqual(await Promise.all(paths.map(path => readFile(path))), stable, 'Repeated approved reinstall must be idempotent')
+    assert.deepEqual(await readFile(ledger.filename), history)
+    assert.deepEqual(await readFile(original.application.metadataPath), context)
+    assert.deepEqual(await readdir(f.project), [])
+  }
+})
+
+test('an interrupted authorization write leaves a reusable application identity but never grants an unapproved restart', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const f = await fixture(t)
+  await f.start()
+  const set = f.orca.storage.set
+  f.orca.storage.set = async (key, value) => {
+    if (key === authorizationKey) throw new Error('fixture authorization storage unavailable')
+    await set(key, value)
+  }
+  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'install' })
+  await assert.rejects(f.request(requests.apply, { planId: plan.planId }), /授权.*未知/)
+  const state = await f.request<IntegrationState>(requests.read)
+  assert.equal(state.state, 'unavailable')
+  assert.match(state.detail!, /授权.*未知/)
+  const context = join(f.home, '.local/state/orca-refra/application.json')
+  const application = await readApplicationRuntime(context)
+  const bytes = await readFile(context)
+  assert.equal(f.data.has(authorizationKey), false)
+  await assert.rejects(readFile(join(application.installationRoot, '.refra-installing')), { code: 'ENOENT' })
+  await deactivate()
+  const trace = await readFile(f.trace)
+  await f.start()
+  assert.equal((await f.request<IntegrationState>(requests.read)).state, 'approval_required')
+  assert.deepEqual(await readFile(f.trace), trace)
+  assert.deepEqual(await readFile(context), bytes)
+  f.orca.storage.set = set
+  assert.deepEqual((await install(f)).application, application)
+  assert.deepEqual(await readFile(context), bytes)
+  assert.deepEqual(await readdir(f.project), [])
+})
+
+test('empty registration storage cannot bypass an active meeting when reinstalling the retained application identity', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const f = await fixture(t)
+  await f.start()
+  const installed = await install(f)
+  assert.ok(installed.application)
+  const ledger = await historicalLedger(f.project, installed.application, false)
+  const bytes = await readFile(ledger.filename)
+  await deactivate()
+  const next = new Map<string, unknown>()
+  f.useStorage(next)
+  await f.start()
+  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'install' })
+  assert.deepEqual(plan.conflicts, [])
+  await assert.rejects(f.request(requests.apply, { planId: plan.planId }), /活动会议/)
+  assert.equal(next.has(authorizationKey), false)
+  assert.deepEqual(await readFile(ledger.filename), bytes)
+  assert.deepEqual(await readApplicationRuntime(installed.application.metadataPath), installed.application)
+  assert.equal(ledger.close().state, 'closed')
+  assert.deepEqual((await install(f)).application, installed.application)
   assert.deepEqual(await readdir(f.project), [])
 })

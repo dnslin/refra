@@ -1,7 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import { link, mkdtemp, open, readdir, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
-import { bootstrapComponent, componentIdentity, newComponentIdentity } from './component-bootstrap.ts'
-import type { ComponentIdentity, ComponentStore } from './component-bootstrap.ts'
+import { readInstalledApplication } from './application-runtime.ts'
 import type { ApplicationRuntime } from './application-runtime.ts'
 import { plainDirectory, isMissing } from './host-protocol.ts'
 import { contentHash, integrationFileByteLimit, integrationOwner, ownerFilename, parseOwner, readLocalInstance, readOwnedFile } from './skill-entry.ts'
@@ -13,7 +13,6 @@ export type InstallationInput = {
   home: string | undefined
   projects: { roots: string[]; truncated: boolean }
   workspaces: { roots: string[]; truncated: boolean }
-  store: ComponentStore
   queryStatus: StatusQuery
   signalProcess?: SignalProcess
   resources: { clientCommand: string[]; entryCommand: string[]; skillTemplate?: string }
@@ -23,7 +22,7 @@ type Target = { directory: string; hosts: string[]; files: PlannedFile[]; owner?
 export type InstallationPlan = {
   scope: 'user-current-local-instance'
   input: InstallationInput
-  identity: ComponentIdentity
+  identity: Pick<ApplicationRuntime, 'version' | 'installationId' | 'profileId'>
   runtime: ApplicationRuntime
   runtimeId: string
   appPid: number
@@ -143,7 +142,7 @@ function same(a: FileSnapshot | undefined, b: FileSnapshot | undefined): boolean
   return a === undefined ? b === undefined : !!b && a.sha === b.sha && a.mtime === b.mtime && a.inode === b.inode
 }
 
-async function makePlan(input: InstallationInput, candidate?: ComponentIdentity, heldClaim = false): Promise<InstallationPlan> {
+async function makePlan(input: InstallationInput, candidate?: InstallationPlan['identity'], heldClaim = false): Promise<InstallationPlan> {
   if (!input.home || !isAbsolute(input.home)) throw new Error('缺少绝对 HOME；不回退当前项目或系统默认 HOME。')
   if (input.projects.truncated !== false || input.workspaces.truncated !== false) throw new Error('项目/工作区根列表不完整；拒绝生成写入计划。')
   const home = await realpath(input.home)
@@ -166,8 +165,10 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
     if (command.length < 2 || command.length > 60 || !command.every(part => typeof part === 'string' && part.length > 0 && part.length <= 4096 && !part.includes('\0'))
       || !isAbsolute(command[0]!) || !isAbsolute(command.at(-1)!)) throw new Error('包资源需要程序提供的绝对运行时/脚本 argv。')
   }
-  const storedIdentity = await componentIdentity(input.store)
-  const identity = storedIdentity ?? candidate ?? newComponentIdentity()
+  const stored = await readInstalledApplication(app)
+  // A first-install plan holds only an unpublished candidate; application.json is the sole persisted identity.
+  const identity = stored ? { version: 1 as const, installationId: stored.installationId, profileId: stored.profileId }
+    : candidate ?? { version: 1 as const, installationId: randomUUID(), profileId: randomUUID() }
   const { runtimeId, appPid } = await readLocalInstance(input.queryStatus)
   const runtime: ApplicationRuntime = { version: 1, installationRoot: app, installationId: identity.installationId, profileId: identity.profileId, metadataPath: join(app, 'application.json') }
   const entry: EntryMetadata = { version: 2, installationId: identity.installationId, profileId: identity.profileId, runtimeId, appPid, contextPath: runtime.metadataPath,
@@ -187,7 +188,7 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
       marker = await readOwnedFile(join(directory, ownerFilename))
       if (marker) {
         owner = parseOwner(marker.text)
-        if (!storedIdentity) blockingConflict(`既有 owned 安装缺少持久身份；不会重建身份：${directory}`)
+        if (!stored) blockingConflict(`既有 owned 安装缺少应用身份文件 application.json：${directory}`)
         if (owner.installationId !== identity.installationId || owner.profileId !== identity.profileId) blockingConflict(`目录属于另一个组件身份：${directory}`)
         if (owner.runtimeId !== null && (owner.runtimeId !== runtimeId || owner.appPid !== appPid)) {
           if (owner.runtimeId === runtimeId || owner.appPid === appPid) blockingConflict(`实例/PID 变化无法证明旧应用已退出：${directory}`)
@@ -199,12 +200,12 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
         for (const [name, hash] of Object.entries(owner.files)) {
           const current = await readOwnedFile(join(directory, name))
           if (!(name in contents)) blockingConflict(`owned 文件清单不合规：${join(directory, name)}`)
-          else if (!current || current.sha !== hash) conflicts.push(`owned 文件被用户修改或缺失：${join(directory, name)}`)
+          else if (current && current.sha !== hash && current.sha !== contentHash(contents[name]!)) conflicts.push(`owned 文件被用户修改：${join(directory, name)}`)
         }
-      } else if (existing.length) blockingConflict(`非空外来目录没有本组件 owner marker：${directory}`)
+      } else if (existing.length && !(directory === app && stored)) blockingConflict(`非空外来目录没有本组件 owner marker：${directory}`)
       for (const [name, content] of Object.entries(contents)) {
         const path = join(directory, name), previous = await readOwnedFile(path)
-        if (previous && !owner?.files[name]) blockingConflict(`外来同名文件不属于本组件：${path}`)
+        if (previous && !owner?.files[name] && !(stored && path === stored.metadataPath)) blockingConflict(`外来同名文件不属于本组件：${path}`)
         files.push({ path, content, previous })
       }
     } catch (error) {
@@ -219,13 +220,13 @@ async function makePlan(input: InstallationInput, candidate?: ComponentIdentity,
     }
     targets.push({ directory, hosts, files, owner })
   }
-  return { scope: 'user-current-local-instance', input, identity, runtime, runtimeId, appPid, persistedIdentity: storedIdentity !== undefined, directories: [...new Set(directories)], targets, conflicts, removalConflicts,
+  return { scope: 'user-current-local-instance', input, identity, runtime, runtimeId, appPid, persistedIdentity: stored !== undefined, directories: [...new Set(directories)], targets, conflicts, removalConflicts,
     transientPaths: [join(app, claimName), ...targets.map(target => join(target.directory, '.refra-preserved-*'))],
     changes: targets.flatMap(target => target.files.filter(file => file.previous?.sha !== contentHash(file.content))
       .map(file => ({ path: file.path, action: file.previous ? 'update' as const : 'create' as const }))) }
 }
 
-export async function planUserInstallation(input: InstallationInput, candidate?: ComponentIdentity): Promise<InstallationPlan> {
+export async function planUserInstallation(input: InstallationInput, candidate?: InstallationPlan['identity']): Promise<InstallationPlan> {
   return makePlan(input, candidate)
 }
 
@@ -312,24 +313,29 @@ async function publishInstallation(plan: InstallationPlan, refresh: boolean): Pr
   if (!current.changes.length) return { runtime: current.runtime, changed: [], preserved: [] }
   const release = await claim(current, true)
   const changed: string[] = [], preserved: string[] = []
-  let retainClaim = false
   try {
     const locked = await checkPlan(plan, true)
     if (locked.conflicts.length) throw new Error(`发布占用内重新核验冲突：\n${locked.conflicts.join('\n')}`)
     if (refresh) checkRefreshOwnership(locked)
     checkApprovedFiles(plan, locked)
-    const runtime = await bootstrapComponent(plan.input.store, plan.identity, locked.runtime.installationRoot, locked.persistedIdentity ? 'reuse' : 'initialize')
+    const runtime = locked.runtime
+    const authoritative = await readInstalledApplication(runtime.installationRoot)
+    if ((locked.persistedIdentity && !authoritative) || (authoritative &&
+      (authoritative.installationId !== runtime.installationId || authoritative.profileId !== runtime.profileId))) {
+      throw new Error('批准后的应用身份文件缺失或变化；不会重建身份或改写历史。')
+    }
+    const authority = locked.targets.flatMap(target => target.files).find(file => file.path === runtime.metadataPath)!
+    await publish(authority.path, authority.content, authority.previous, changed, preserved)
     for (const target of locked.targets) {
       const marker = target.files.at(-1)!
       if (!marker.previous) await publish(marker.path, marker.content, undefined, changed, preserved)
-      for (const file of target.files.slice(0, -1)) await publish(file.path, file.content, file.previous, changed, preserved)
+      for (const file of target.files.slice(0, -1)) {
+        if (file.path !== runtime.metadataPath) await publish(file.path, file.content, file.previous, changed, preserved)
+      }
       if (marker.previous) await publish(marker.path, marker.content, marker.previous, changed, preserved)
     }
     return { runtime, changed, preserved }
-  } catch (error) {
-    retainClaim = error instanceof Error && 'code' in error && error.code === 'identity_write_unknown'
-    throw error
-  } finally { if (!retainClaim) await release() }
+  } finally { await release() }
 }
 
 export async function applyUserInstallation(plan: InstallationPlan, approval: { approved: boolean }): Promise<{ runtime: ApplicationRuntime; changed: string[]; preserved: string[] }> {
@@ -371,6 +377,11 @@ export async function removeUserInstallation(plan: InstallationPlan, approval: {
       const remaining: Record<string, string> = {}
       for (const [name, hash] of Object.entries(target.owner.files)) {
         const path = join(target.directory, name)
+        if (path === plan.runtime.metadataPath) {
+          remaining[name] = hash
+          preserved.push(path)
+          continue
+        }
         let snapshot: FileSnapshot | undefined
         try { snapshot = await readOwnedFile(path) } catch (error) {
           remaining[name] = hash

@@ -2,8 +2,6 @@ import { randomUUID } from 'node:crypto'
 import type { IntegrationPlanView, IntegrationStatus } from '../shared/integration-contract.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { record } from './configuration.ts'
-import { componentIdentity } from './component-bootstrap.ts'
-import type { ComponentIdentity } from './component-bootstrap.ts'
 import { validId } from './host-protocol.ts'
 import { readApplicationRuntime } from './application-runtime.ts'
 import type { ApplicationRuntime } from './application-runtime.ts'
@@ -52,7 +50,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
       if (JSON.stringify(await authorization()) !== JSON.stringify(value)) throw new Error('安装授权读回不一致。')
     } catch (cause) { throw new Error('安装授权写入/读回结果未知；应用通道未启用。', { cause }) }
   }
-  async function prepare(candidate?: ComponentIdentity): Promise<Prepared> {
+  async function prepare(candidate?: InstallationPlan['identity']): Promise<Prepared> {
     const env = { ...(dependencies.env ?? process.env) }
     if (!env.HOME) throw new Error('缺少 Worker HOME；不会回落项目目录。')
     const [workspaces, projects, focus] = await Promise.all([
@@ -64,7 +62,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     const resources = await loadIntegrationResources(dependencies.workerURL ?? workerURL, env)
     // These roots only exclude installation writes; they never establish business host identity.
     // workspace.list permits unnamed local folders, unlike project.list's named-host contract.
-    const input: InstallationInput = { home: env.HOME, store: orca.storage,
+    const input: InstallationInput = { home: env.HOME,
       projects: { roots: projects.projects.filter(row => row.hostId === 'local').map(row => row.path).sort(), truncated: false },
       workspaces: { roots: workspaces.workspaces.filter(row => row.hostId === 'local' || (row.hostId === null && row.kind === 'folder')).map(row => row.path).sort(), truncated: false },
       queryStatus: () => queryIntegrationCli(env, ['status']), signalProcess: dependencies.signalProcess,
@@ -86,10 +84,10 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
       const grant = await authorization()
       if (!grant) { state = { state: 'approval_required', mode: 'inactive' }; return }
       if (!grant.enabled) { state = { state: 'disabled', mode: 'inactive' }; return }
-      const identity = await componentIdentity(orca.storage)
-      if (!identity || identity.installationId !== grant.installationId || identity.profileId !== grant.profileId) throw new Error('安装授权与持久身份不连续；不会自动重建身份或安装。')
       if (!sqliteAvailable) throw new Error('当前 Worker 缺少 SQLite，应用配置通道不可用。')
       const current = await prepare()
+      if (!current.plan.persistedIdentity || current.plan.identity.installationId !== grant.installationId
+        || current.plan.identity.profileId !== grant.profileId) throw new Error('安装授权与应用身份不一致；不会自动重建身份或安装。')
       const result = await refreshUserInstallation(current.plan.input)
       requireActive()
       ready(result.runtime, current.env)
@@ -101,9 +99,9 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     try {
       const grant = await authorization()
       if (!grant?.enabled) return
-      const identity = await componentIdentity(orca.storage)
-      if (!current || !identity || identity.installationId !== grant.installationId || identity.profileId !== grant.profileId
-        || current.installationId !== grant.installationId || current.profileId !== grant.profileId) throw new Error('安装授权或持久身份已失效；保留原会议，不继续派发。')
+      if (!current || current.installationId !== grant.installationId || current.profileId !== grant.profileId) {
+        throw new Error('安装授权或应用身份已失效；保留原会议，不继续派发。')
+      }
       const runtime = await readApplicationRuntime(current.metadataPath)
       if (runtime.installationRoot !== current.installationRoot || runtime.installationId !== current.installationId
         || runtime.profileId !== current.profileId) throw new Error('应用安装上下文已变化；保留原会议，不继续派发。')
