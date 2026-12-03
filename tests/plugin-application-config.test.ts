@@ -12,7 +12,8 @@ import { applicationDirectories, readApplicationRuntime } from '../src/plugin/ap
 import { createHostService, discoverScopes } from '../src/plugin/host-service.ts'
 import { deliveryName, publishDelivery, readDelivery, regularDatabase } from '../src/plugin/host-protocol.ts'
 import type { HostCommand, ReceiptEnvelope } from '../src/plugin/host-protocol.ts'
-import { probeSQLite } from '../src/plugin/meeting-store.ts'
+import { MeetingStore, probeSQLite } from '../src/plugin/meeting-store.ts'
+import { savePreparation } from './fixtures/saved-preparation.ts'
 
 const exec = promisify(execFile)
 const repo = resolve(import.meta.dirname, '..')
@@ -155,11 +156,11 @@ test('application service rejects cross-scope and unverified commands while pres
   assert.ok(dirs)
   const stamp = { installationId: runtime.installationId, profileId: runtime.profileId }
   const command = (id: string): HostCommand => ({ protocolVersion: 1, commandId: id, issuedAt: Date.now(), actor, action: { operation: 'configuration' }, runtime: stamp })
-  let reads = 0
+  const store = new MeetingStore(sqlite!, await regularDatabase(dirs.state), scope)
+  try { savePreparation(store, { project: { hostId: 'local', projectId: scope.projectId, workspaceId: scope.workspaceId, workspaceName: 'Fixture' }, revision: 17, configuration: preparation }) } finally { store.close() }
   const errors: string[] = []
   const service = (startedAt = 0) => createHostService({ application: runtime, sqlite, startedAt,
     query: async args => { assert.deepEqual(args.slice(0, 2), ['terminal', 'show']); return { terminal: { ...actor, executionHostId: 'local', connected: true, worktreePath: actor.root } } },
-    configuration: async () => { reads++; return { project: { hostId: 'local', projectId: scope.projectId, workspaceId: scope.workspaceId, workspaceName: 'Fixture' }, revision: 17, configuration: preparation } },
     changed() { throw new Error('Configuration must not emit a business change') }, report(_operation, error) { errors.push(String(error)) } })
   async function deliver(item: HostCommand, target = service()) {
     const name = deliveryName(item)
@@ -184,9 +185,11 @@ test('application service rejects cross-scope and unverified commands while pres
   assert.equal(blocked.ok, false)
   if (blocked.ok) assert.fail('Unverified host mutations must fail')
   assert.equal(blocked.error.code, 'host_binding_unverified')
-  assert.equal(reads, 0)
   const good = command('same-id')
-  assert.equal((await deliver(good)).ok, true)
+  const saved = await deliver(good)
+  assert.ok(saved.ok && saved.value.state === 'configuration')
+  assert.equal(saved.value.revision, 17)
+  assert.deepEqual(saved.value.configuration, preparation)
   const conflicting = await deliver({ ...good, actor: { ...actor, incarnationId: 'other-incarnation' } })
   assert.equal(conflicting.ok, false)
   if (conflicting.ok) assert.fail('Changed content must conflict with a previous command id')
@@ -196,7 +199,6 @@ test('application service rejects cross-scope and unverified commands while pres
   assert.equal(expired.ok, false)
   if (expired.ok) assert.fail('Old Worker commands must expire')
   assert.equal(expired.error.code, 'command_expired')
-  assert.equal(reads, 1)
   const database = new sqlite!.DatabaseSync(await regularDatabase(dirs.state))
   database.exec("CREATE TRIGGER reject_config_receipt BEFORE INSERT ON commands BEGIN SELECT RAISE(ABORT, 'fixture uncertain commit'); END;")
   database.close()

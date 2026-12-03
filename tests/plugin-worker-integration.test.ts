@@ -17,6 +17,7 @@ import { MeetingStore, probeSQLite } from '../src/plugin/meeting-store.ts'
 import { regularDatabase } from '../src/plugin/host-protocol.ts'
 import type { HostCommand } from '../src/plugin/host-protocol.ts'
 import type { HostAction } from '../src/shared/plugin-contract.ts'
+import { savePreparation } from './fixtures/saved-preparation.ts'
 
 const requests = { read: 'refra.integration.read', plan: 'refra.integration.plan', apply: 'refra.integration.apply', remove: 'refra.integration.remove' }
 const authorizationKey = 'refra.integration.authorization.v1'
@@ -489,17 +490,21 @@ test('root exclusion never converts unnamed or remote workspace rows into local 
   await f.start()
   await install(f)
   const current = await f.request<{value:{project:unknown;revision:number}}>('refra.configuration.read')
+  assert.equal((await f.request<{ ok: boolean }>('refra.configuration.save', { project: current.value.project, expectedRevision: 0, configuration })).ok, true)
   const before = [...f.writes]
   f.workspaces[0]!.kind = 'folder'
   for (const hostId of [null, 'ssh:fixture', 'runtime:fixture']) {
     f.workspaces[0]!.hostId = hostId
-    const read = await f.request<{ok:boolean;value?:{project:{hostId:string}};error?:{code:string}}>('refra.configuration.read')
+    const read = await f.request<{ok:boolean;value?:{project:{hostId:string};revision:number;configuration:unknown};error?:{code:string}}>('refra.configuration.read')
     if (hostId === null) {
       assert.equal(read.ok, false)
       assert.equal(read.error?.code, 'project_unresolved')
     } else {
       assert.equal(read.ok, true)
       assert.equal(read.value?.project.hostId, hostId)
+      assert.equal(read.value?.revision, 0)
+      assert.equal(read.value?.configuration, null)
+      assert.equal((await f.request<{ error: { code: string } }>('refra.panel.read')).error.code, 'project_root_unverified')
     }
     const result = await f.request<{ok:boolean;error:{code:string}}>('refra.configuration.save', { project: hostId === null ? current.value.project : read.value!.project, expectedRevision: current.value.revision, configuration })
     assert.equal(result.ok, false)
@@ -538,8 +543,9 @@ async function historicalLedger(project: string, application: NonNullable<Integr
       runtime: { installationId: application.installationId, profileId: application.profileId } }
     const store = new MeetingStore(sqlite!, filename, scope)
     try {
-      const result = store.apply(command, () => store.mutate(command, { revision: 3,
-        project: { hostId: 'local', projectId: 'fixture', workspaceId: scope.workspaceId, workspaceName: 'Fixture' }, configuration }))
+      savePreparation(store, { revision: 3,
+        project: { hostId: 'local', projectId: 'fixture', workspaceId: scope.workspaceId, workspaceName: 'Fixture' }, configuration })
+      const result = store.apply(command, () => store.mutate(command))
       assert.ok(result.ok, JSON.stringify(result))
       return result.value
     } finally { store.close() }
@@ -658,3 +664,65 @@ test('empty registration storage cannot bypass an active meeting when reinstalli
   assert.deepEqual((await install(f)).application, installed.application)
   assert.deepEqual(await readdir(f.project), [])
 })
+
+for (const scenario of ['unchanged', 'user-edits', 'active-meeting', 'foreign-owner', 'out-of-scope-owned', 'missing-owner'] as const) {
+  test(`corrupt identity removal ${scenario} keeps identity and history while respecting ownership`, async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const f = await fixture(t)
+    await f.start()
+    const installed = await install(f)
+    assert.ok(installed.application)
+    const runtime = installed.application
+    const ledger = await historicalLedger(f.project, runtime, scenario !== 'active-meeting')
+    const history = await readFile(ledger.filename)
+    const invalid = '{ user-edited invalid application identity\n'
+    await writeFile(runtime.metadataPath, invalid)
+    const skill = join(f.home, '.agents/skills/refra')
+    const marker = join(skill, '.refra-owner.json')
+    if (scenario === 'user-edits') {
+      await writeFile(join(skill, 'SKILL.md'), 'user-edited skill')
+      await writeFile(join(skill, 'install.json'), 'foreign replacement metadata')
+      await writeFile(join(skill, 'notes.txt'), 'user notes')
+    } else if (scenario === 'foreign-owner' || scenario === 'out-of-scope-owned') {
+      const owner = JSON.parse(await readFile(marker, 'utf8'))
+      await writeFile(marker, JSON.stringify(scenario === 'foreign-owner' ? { ...owner, installationId: 'foreign-installation' }
+        : { ...owner, files: { ...owner.files, '../outside.txt': '0'.repeat(64) } }))
+    } else if (scenario === 'missing-owner') await rm(marker)
+    const protectedPaths = [runtime.metadataPath, ledger.filename, join(runtime.installationRoot, 'entry.json'), join(skill, 'SKILL.md'), join(skill, 'install.json')]
+    const protectedBytes = await Promise.all(protectedPaths.map(path => readFile(path)))
+    const grant = structuredClone(f.data.get(authorizationKey))
+    assert.equal((await f.request<IntegrationState>(requests.read)).state, 'unavailable')
+    assert.equal((await f.request<{ ok: boolean }>('refra.configuration.read')).ok, false)
+    await assert.rejects(f.request(requests.plan, { operation: 'install' }), /JSON|json|property/)
+    const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'remove' })
+    if (scenario === 'foreign-owner' || scenario === 'out-of-scope-owned' || scenario === 'missing-owner') {
+      assert.ok(plan.conflicts.length > 0)
+      await assert.rejects(f.request(requests.remove, { planId: plan.planId }), /冲突|owner|身份/)
+      assert.deepEqual(f.data.get(authorizationKey), grant)
+      assert.deepEqual(await Promise.all(protectedPaths.map(path => readFile(path))), protectedBytes)
+    } else if (scenario === 'active-meeting') {
+      await assert.rejects(f.request(requests.remove, { planId: plan.planId }), /活动会议/)
+      assert.deepEqual(f.data.get(authorizationKey), grant)
+      assert.deepEqual(await Promise.all(protectedPaths.map(path => readFile(path))), protectedBytes)
+    } else {
+      assert.deepEqual(plan.conflicts, [])
+      assert.ok(!plan.files.some(file => file.path === runtime.metadataPath || file.path === ledger.filename))
+      if (scenario === 'user-edits') assert.ok(!plan.files.some(file => file.path === join(skill, 'SKILL.md') || file.path === join(skill, 'install.json')))
+      const result = await f.request<IntegrationRemoval>(requests.remove, { planId: plan.planId })
+      assert.equal(result.state.state, 'disabled')
+      assert.ok(result.removed.includes(join(runtime.installationRoot, 'entry.json')))
+      if (scenario === 'unchanged') for (const name of ['SKILL.md', 'install.json']) assert.ok(result.removed.includes(join(skill, name)))
+      else {
+        assert.equal(await readFile(join(skill, 'SKILL.md'), 'utf8'), 'user-edited skill')
+        assert.equal(await readFile(join(skill, 'install.json'), 'utf8'), 'foreign replacement metadata')
+        assert.equal(await readFile(join(skill, 'notes.txt'), 'utf8'), 'user notes')
+      }
+      await deactivate()
+      await f.start()
+      assert.equal((await f.request<IntegrationState>(requests.read)).state, 'disabled')
+    }
+    assert.equal(await readFile(runtime.metadataPath, 'utf8'), invalid)
+    assert.deepEqual(await readFile(ledger.filename), history)
+    assert.deepEqual(await readdir(f.project), [])
+  })
+}

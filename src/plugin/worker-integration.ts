@@ -5,7 +5,7 @@ import { record } from './configuration.ts'
 import { validId } from './host-protocol.ts'
 import { readApplicationRuntime } from './application-runtime.ts'
 import type { ApplicationRuntime } from './application-runtime.ts'
-import { applyUserInstallation, planUserInstallation, refreshUserInstallation, removeUserInstallation } from './user-integration.ts'
+import { applyUserInstallation, planUserInstallation, planUserRemoval, refreshUserInstallation, removeUserInstallation } from './user-integration.ts'
 import type { InstallationInput, InstallationPlan } from './user-integration.ts'
 import { loadIntegrationResources, queryIntegrationCli, queryIntegrationResult } from './integration-resources.ts'
 import type { SignalProcess } from './runtime-liveness.ts'
@@ -50,7 +50,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
       if (JSON.stringify(await authorization()) !== JSON.stringify(value)) throw new Error('安装授权读回不一致。')
     } catch (cause) { throw new Error('安装授权写入/读回结果未知；应用通道未启用。', { cause }) }
   }
-  async function prepare(candidate?: InstallationPlan['identity']): Promise<Prepared> {
+  async function prepare(operation: InstallationPlan['operation'] = 'install', candidate?: InstallationPlan['identity']): Promise<Prepared> {
     const env = { ...(dependencies.env ?? process.env) }
     if (!env.HOME) throw new Error('缺少 Worker HOME；不会回落项目目录。')
     const [workspaces, projects, focus] = await Promise.all([
@@ -67,7 +67,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
       workspaces: { roots: workspaces.workspaces.filter(row => row.hostId === 'local' || (row.hostId === null && row.kind === 'folder')).map(row => row.path).sort(), truncated: false },
       queryStatus: () => queryIntegrationCli(env, ['status']), signalProcess: dependencies.signalProcess,
       resources: { clientCommand: [resources.node, resources.client], entryCommand: [resources.node, resources.launcher], skillTemplate: resources.template } }
-    const plan = await planUserInstallation(input, candidate)
+    const plan = await (operation === 'remove' ? planUserRemoval(input) : planUserInstallation(input, candidate))
     const stamp = JSON.stringify({ resources: resources.fingerprint, focus: focus?.workspaceId ?? null,
       environment: [env.HOME, env.PATH, env.ORCA_CLI_COMMAND, env.ORCA_DEV_REPO_ROOT, env.ORCA_USER_DATA_PATH],
       roots: [input.projects, input.workspaces], authorization: await authorization(), identity: plan.identity, persistedIdentity: plan.persistedIdentity,
@@ -115,10 +115,10 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     pending = undefined
     try {
       if (operation === 'install' && !sqliteAvailable) throw new Error('当前 Worker 缺少 SQLite，不能安装不可用的应用通道。')
-      const current = await prepare()
+      const current = await prepare(operation)
       if (operation === 'remove') {
         const owner = current.plan.targets.find(target => target.hosts.includes('application'))?.owner
-        if (!current.plan.persistedIdentity || owner?.installationId !== current.plan.identity.installationId || owner.profileId !== current.plan.identity.profileId) throw new Error('没有可移除的本组件 owned 安装身份。')
+        if (owner?.installationId !== current.plan.identity.installationId || owner.profileId !== current.plan.identity.profileId) throw new Error('没有可移除的本组件 owned 安装身份。')
       }
       requireActive()
       const issuedAt = now(), expiresAt = issuedAt + 60_000, id = randomUUID()
@@ -135,7 +135,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     pending = undefined
     if (!saved || saved.id !== args.planId || saved.caller !== caller || saved.operation !== operation) throw new Error('安装计划不存在、已消费或 caller/操作不匹配。')
     if (now() < saved.issuedAt || now() > saved.expiresAt) throw new Error('安装计划已过期；请重新生成。')
-    const current = await prepare(saved.plan.identity)
+    const current = await prepare(operation, saved.plan.identity)
     requireActive()
     if (now() < saved.issuedAt || now() > saved.expiresAt) throw new Error('安装计划在重新核验期间过期；请重新生成。')
     if (current.stamp !== saved.stamp) throw new Error('计划的上下文、文件或资源已变化；必须重新生成计划。')

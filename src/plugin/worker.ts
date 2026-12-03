@@ -26,9 +26,6 @@ const storeFailure = () => fail('storage_unavailable', '无法读取或保存Ref
 const sameProject = (a: ProjectIdentity, b: ProjectIdentity) => a.hostId === b.hostId && a.projectId === b.projectId && a.workspaceId === b.workspaceId
 const panelWorkspaceId = (id: string) => /[\\/]/.test(id) ? `refra:${createHash('sha256').update(id).digest('hex')}` : id
 
-function configurationKey(application: ApplicationRuntime, project: ProjectIdentity) {
-  return `preparation-v2-${createHash('sha256').update(JSON.stringify([application.installationId, application.profileId, project.hostId, project.projectId, project.workspaceId])).digest('hex')}`
-}
 let stop: (() => Promise<void>) | undefined
 
 export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: OrcaQuery, dependencies: WorkerIntegrationDependencies = {}) {
@@ -79,30 +76,25 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
         scope: { projectId: source.projectId, workspaceId, root: await realpath(row.path) } } : null
     } catch (error) { report('读取Refra项目上下文失败', error); return null }
   }
-  async function readStored(current: PanelProject): Promise<ConfigurationSnapshot> {
-    const runtime = integration.application()
-    if (!runtime) throw new Error('应用上下文不可用；不会读取旧准备配置。')
-    const raw = await orca.storage.get(configurationKey(runtime, current))
-    if (raw === null) return { project: current, revision: 0, configuration: null }
-    const saved = record(raw)
-    if (!saved || !validRevision(saved.revision) || saved.revision === 0) throw new Error('准备配置记录的版本无效。')
-    const parsed = parseConfiguration(saved.configuration, { requireRole: true })
-    if ('fields' in parsed) throw new Error('已保存的准备配置格式无效。')
-    return { project: current, revision: saved.revision, configuration: parsed.configuration }
+  async function readStored(current: { view: PanelProject; scope: ProjectScope }): Promise<ConfigurationSnapshot> {
+    if (!service) throw new Error('应用上下文不可用；不会读取旧准备配置。')
+    if (current.view.hostId !== 'local') return { project: current.view, revision: 0, configuration: null }
+    return { project: current.view, ...await service.readConfiguration(current.scope) }
   }
   async function readConfiguration(): Promise<PluginResult<ConfigurationSnapshot>> {
     if (!integration.application()) return integrationFailure()
     const current = await project()
     if (!current) return unresolved()
-    try { return ok(await readStored(current.view)) } catch (error) { report('读取Refra准备配置失败', error); return storeFailure() }
+    try { return ok(await readStored(current)) } catch (error) { report('读取Refra准备配置失败', error); return storeFailure() }
   }
   async function readPanel(): Promise<PluginResult<PanelSnapshot>> {
     if (!integration.application() || !service) return integrationFailure()
     const current = await project()
     if (!current) return unresolved()
+    if (current.view.hostId !== 'local') return fail('project_root_unverified', '仅支持本机已登记项目。')
     if (!backend.sqlite) return fail('sqlite_unavailable', '当前 Worker 无法读取会议 SQLite。')
     try {
-      const configuration = await readStored(current.view)
+      const configuration = await readStored(current)
       const meeting = await service.view(current.scope)
       if (await currentWorkspace() !== current.workspaceId) return changed()
       return ok({ ...meeting, project: current.view, revision: configuration.revision })
@@ -177,7 +169,7 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
     const current = await project()
     if (!current) { await updateStatus('Refra · 未识别项目'); return }
     try {
-      const configuration = await readStored(current.view)
+      const configuration = await readStored(current)
       const meeting = await service?.view(current.scope)
       await updateStatus(meeting?.state === 'meeting' ? `Refra · ${meeting.phase} · ${meeting.answeredCount}/${meeting.configuration.seats.length}`
         : configuration.configuration ? 'Refra · 配置已保存' : 'Refra · 配置尚未保存')
@@ -189,8 +181,7 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
     catch (error) { report('读取可用 Agent 失败', error); return fail('agent_catalog_unavailable', '无法读取 Orca 可用 Agent，请重试。') }
   }
   async function saveConfiguration(input: unknown): Promise<PluginResult<ConfigurationSaved>> {
-    const runtime = integration.application()
-    if (!runtime) return integrationFailure()
+    if (!integration.application() || !service) return integrationFailure()
     const args = record(input), expected = identity(args?.project), expectedRevision = args?.expectedRevision
     if (!expected || !validRevision(expectedRevision)) return fail('invalid_input', '缺少有效的项目标识或配置版本。')
     const parsed = parseConfiguration(args?.configuration, { requireRole: true })
@@ -198,13 +189,6 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
     const current = await project()
     if (!current) return unresolved()
     if (!sameProject(current.view, expected)) return changed()
-    let revision: number
-    try {
-      const saved = await readStored(current.view)
-      if (saved.revision !== expectedRevision) return fail('revision_conflict', '配置已更新；请重读后再保存。')
-      revision = saved.revision + 1
-      if (!validRevision(revision)) throw new Error('准备配置版本已达上限。')
-    } catch (error) { report('读取配置版本失败', error); return storeFailure() }
     if (current.view.hostId !== 'local') return fail('agent_catalog_unavailable', '当前只核验本机 Orca。')
     const catalog = await listAvailableAgents()
     if (!catalog.ok) return catalog
@@ -212,11 +196,13 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
     for (const [index, seat] of parsed.configuration.seats.entries()) if (!available.has(seat.agent)) missing.push({ field: `seats.${index}.agent`, code: 'invalid', message: '该 Agent 已不可用，请重新选择。' })
     if (missing.length) return fail('agent_unavailable', '部分席位的 Agent 已不可用。', missing)
     try { if (await currentWorkspace() !== current.workspaceId) return changed() } catch (error) { report('保存前核对工作区失败', error); return unresolved() }
-    try { await orca.storage.set(configurationKey(runtime, current.view), { revision, configuration: parsed.configuration }) }
+    let saved: PluginResult<{ revision: number }>
+    try { saved = await service.saveConfiguration(current.scope, expectedRevision, parsed.configuration) }
     catch (error) { report('保存Refra配置失败', error); return storeFailure() }
+    if (!saved.ok) return saved
     orca.panels.post(panelChanged, { projectId: current.view.projectId })
     await refreshStatus()
-    return ok({ project: expected, revision })
+    return ok({ project: expected, revision: saved.value.revision })
   }
   const loadProjects = async () => { const result = await orca.host.call('project.list'); return result.truncated ? null : result.projects }
   function syncService() {
@@ -238,7 +224,6 @@ export default async function activate(orca: OrcaWorkerApi, agentCatalogQuery?: 
         },
         create: params => orca.host.call('terminal.create', params),
       },
-      configuration: scope => readStored({ hostId: 'local', projectId: scope.projectId, workspaceId: panelWorkspaceId(scope.workspaceId), workspaceName: '' }),
       changed(projectId) { orca.panels.post(panelChanged, { projectId }) } }) : undefined
   }
   function integrationChange<T>(execute: () => Promise<T>): Promise<T> {

@@ -245,6 +245,28 @@ export class FirstRound {
     return ok({ state: 'report_recorded', statementId, phase: this.summary(meeting, executionId).phase })
   }
 
+  missingAnsweredStatement(meetingId: string, includeDiscussion: boolean) {
+    if (!this.hasTables) return
+    const scope = ['SELECT ? AS id'], ids = [meetingId]
+    let columns = 'a.id,a.seat_id,a.input_version', joins = ''
+    if (includeDiscussion) {
+      scope.push('SELECT id FROM discussion_rounds WHERE meeting_id=?')
+      ids.push(meetingId)
+      columns += ',d.id AS round_id'
+      joins += ' LEFT JOIN discussion_rounds d ON d.id=a.meeting_id'
+    }
+    if (this.hasFollowups) {
+      scope.push('SELECT id FROM followups WHERE meeting_id=?')
+      ids.push(meetingId)
+      columns += ',f.request_id AS followup_request'
+      joins += ' LEFT JOIN followups f ON f.id=a.meeting_id'
+    }
+    return this.db.prepare(`SELECT ${columns} FROM first_round_attempts a
+      LEFT JOIN first_round_statements s ON s.attempt_id=a.id AND s.meeting_id=a.meeting_id${joins}
+      WHERE a.meeting_id IN (${scope.join(' UNION ALL ')}) AND a.status='answered' AND s.id IS NULL LIMIT 1`).get(...ids) as
+      (Pick<Attempt, 'id' | 'seat_id' | 'input_version'> & { round_id?: string; followup_request?: string }) | undefined
+  }
+
   #statementSource(meetingId: string, includeDiscussion: boolean) {
     const from = 'FROM first_round_statements s JOIN first_round_attempts a ON a.id=s.attempt_id'
     let columns = 's.seq,s.id,s.body,a.seat_id,a.input_version', joins = '', scope = 'SELECT ? AS id'

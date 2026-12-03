@@ -19,6 +19,7 @@ import { discussionRef } from '../src/plugin/discussion.ts'
 import { FirstRound } from '../src/plugin/first-round.ts'
 import { Followups } from '../src/plugin/followups.ts'
 import { createRefraClient } from '../src/orca-bridge.ts'
+import { savePreparation } from './fixtures/saved-preparation.ts'
 
 const sqlite = (await probeSQLite()).sqlite
 assert.ok(sqlite)
@@ -81,7 +82,9 @@ async function fixture(t: TestContext, limits?: CallLimits, maxDiscussionRounds?
     }
     assert.fail(args.join(' '))
   }
-  const service = createHostService({ application: runtime, sqlite, startedAt: 0, configuration: async () => config, agents: async () => agentIds,
+  const store = new MeetingStore(sqlite!, await regularDatabase(dirs.state), scope)
+  try { savePreparation(store, config) } finally { store.close() }
+  const service = createHostService({ application: runtime, sqlite, startedAt: 0, agents: async () => agentIds,
     reminderBridge, reminderAvailability: async () => undefined, query,
     changed: projectId => { changes.push(projectId) }, report: (kind, detail) => assert.fail(`${kind}: ${detail}`),
   })
@@ -124,7 +127,14 @@ async function fixture(t: TestContext, limits?: CallLimits, maxDiscussionRounds?
           : work.discussion ? { kind: 'discussion', discussion: reportedDiscussion, stance, reason: proposal, suggestion } : { proposal }) }) })
     return { operation: 'report', ...attempt(work), taskId, dispatchId, messageId }
   }
-  return { runtime, dirs, scope, meetingId, inputVersion, config, agentIds, changes, service, command, deliver, claim, dispatch, report, workers,
+  const saveConfiguration = () => {
+    const store = new MeetingStore(sqlite!, join(dirs.state, 'meetings.sqlite'), scope)
+    try {
+      const saved = value(store.saveConfiguration(config.revision, config.configuration!))
+      config.revision = saved.revision
+    } finally { store.close() }
+  }
+  return { runtime, dirs, scope, meetingId, inputVersion, config, saveConfiguration, agentIds, changes, service, command, deliver, claim, dispatch, report, workers,
     actor, successor, rival, inboxReads, setOriginalState: (state: typeof originalState) => { originalState = state },
     query, setSuccessorRun: (active: boolean, objective?: string) => { successorHasRun = active; successorObjective = objective } }
 }
@@ -979,7 +989,8 @@ test('decision package reads every round, full body, suggestion and followup wit
   await f.send({ operation: 'stop', meetingId: f.meetingId })
   await f.send({ operation: 'close', meetingId: f.meetingId, hostSummary: summary })
   f.config.configuration!.topic = '之后另存的新议题，不是闭会配置'
-  const other = value((await f.send({ operation: 'create', configurationRevision: 3, requestId: 'other-meeting' })).result)
+  f.saveConfiguration()
+  const other = value((await f.send({ operation: 'create', configurationRevision: f.config.revision, requestId: 'other-meeting' })).result)
   assert.equal(other.state, 'meeting')
   await f.send({ operation: 'close', meetingId: other.meetingId, hostSummary: '别场不能混入' })
   const filename = await regularDatabase(f.dirs.state)
@@ -1082,6 +1093,49 @@ test('decision package accepts a zero-dispatch closure and keeps absent optional
   assert.ok(!missing.ok && missing.error.code === 'meeting_not_found')
 })
 
+for (const kind of ['proposal', 'discussion', 'followup'] as const) test(`decision package rejects a missing answered ${kind} body with attempt context`, async t => {
+  const f = await completedProposals(t, '应完整保留的首轮提案', 5, 2, true)
+  let expected: { seatId: string; attemptId?: string; roundId?: string; requestId?: string } = { seatId: '1' }
+  let statementId = f.sourceStatementIds[1]
+  if (kind === 'discussion') {
+    const opened = value((await f.send({ operation: 'open-discussion', meetingId: f.meetingId, inputVersion: 1,
+      authorizationId: 'missing-vote', additionalCallLimit: 1, concurrencyLimit: 1, scopeConfirmation: '已批准本轮',
+      candidateText: '未收齐表态的候选', sourceStatementIds: f.sourceStatementIds })).result)
+    assert.equal(opened.state, 'discussion_opened')
+    const { grant } = await f.send({ operation: 'claim', meetingId: f.meetingId, inputVersion: 1, seatId: '1',
+      requestId: 'missing-vote-claim', discussion: discussionRef(opened.discussion) })
+    assert.ok(grant)
+    await f.send(f.dispatch(grant))
+    const answered = value((await f.send(f.report(grant, 'missing-vote-report', '已回答的讨论正文'))).result)
+    assert.equal(answered.state, 'report_recorded')
+    statementId = answered.statementId
+    expected = { seatId: grant.seatId, attemptId: grant.attemptId, roundId: opened.discussion.roundId }
+  } else if (kind === 'followup') {
+    const requestId = 'missing-answer'
+    value(await f.service.submitFollowup(f.scope, { meetingId: f.meetingId, inputVersion: 1,
+      targetSeatId: '1', referenceStatementId: f.sourceStatementIds[0], requestId, question: '回答不能遗漏' }, async () => true))
+    const { grant } = await f.send({ operation: 'claim-followup', meetingId: f.meetingId })
+    assert.ok(grant)
+    await f.send(f.dispatch(grant))
+    const answered = value((await f.send(f.report(grant, 'missing-answer-report', '已回答的追问正文'))).result)
+    assert.equal(answered.state, 'report_recorded')
+    statementId = answered.statementId
+    expected = { seatId: grant.seatId, attemptId: grant.attemptId, requestId }
+  }
+  await f.send({ operation: 'stop', meetingId: f.meetingId })
+  await f.send({ operation: 'close', meetingId: f.meetingId })
+  const db = new sqlite.DatabaseSync(await regularDatabase(f.dirs.state))
+  try {
+    expected.attemptId ??= String(db.prepare('SELECT attempt_id FROM first_round_statements WHERE id=?').get(statementId)?.attempt_id)
+    assert.equal(db.prepare('DELETE FROM first_round_statements WHERE id=?').run(statementId).changes, 1)
+  } finally { db.close() }
+  const result = await f.service.readDecisionPackage(f.scope, f.meetingId)
+  assert.ok(!result.ok)
+  assert.equal(result.error.code, 'statement_not_found')
+  for (const text of [f.meetingId, expected.seatId, expected.attemptId!, expected.roundId ?? expected.requestId ?? '首轮']) assert.ok(result.error.message.includes(text), result.error.message)
+  assert.ok(!('value' in result))
+})
+
 test('decision package reports the owner and stage of a missing explicit source rather than returning a partial package', async t => {
   const f = await completedProposals(t)
   const opened = value((await f.send({ operation: 'open-discussion', meetingId: f.meetingId, inputVersion: 1,
@@ -1107,7 +1161,7 @@ test('decision package exposes read failures and vanished enumerated records wit
   await f.send({ operation: 'close', meetingId: f.meetingId })
   const reports: { operation: string; error: unknown }[] = []
   const reader = createHostService({ application: f.runtime, sqlite, startedAt: 0, query: async () => assert.fail('读取不应查询实时宿主'),
-    configuration: async () => assert.fail('读取不应查询当前准备配置'), changed: () => assert.fail('读取不应发布写入事件'),
+    changed: () => assert.fail('读取不应发布写入事件'),
     report: (operation, error) => { reports.push({ operation, error }) } })
   const missingBody = t.mock.method(FirstRound.prototype, 'statement', () => undefined)
   const missing = await reader.readDecisionPackage(f.scope, f.meetingId)

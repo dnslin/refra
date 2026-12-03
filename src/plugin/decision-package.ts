@@ -51,9 +51,6 @@ export function collectDecisionPackage(store: MeetingStore, meetingId: string): 
         stage = `读取追问 ${item.requestId} 的问题和候选背景`
         const detail = store.followups.read(meetingId, item.requestId)
         if (!detail) return failure('followup_not_found', `会议 ${meetingId}：${stage}时找不到已枚举追问。`)
-        if (detail.phase === 'answered' && !detail.answerStatementId) {
-          return failure('storage_unavailable', `会议 ${meetingId}：${stage}已标记回答，但缺少回答关联。`)
-        }
         data.followups.push(detail)
       }
       if (page.nextCursor === null) break
@@ -117,6 +114,12 @@ export function collectDecisionPackage(store: MeetingStore, meetingId: string): 
         const missing = requireStatement(followup.answerStatementId, source)
         if (missing) return missing
       }
+    }
+    stage = '核对已回答的正式正文'
+    const missing = store.firstRound.missingAnsweredStatement(meetingId, store.discussions.exists)
+    if (missing) {
+      const context = missing.round_id ? `讨论轮次 ${missing.round_id}` : missing.followup_request ? `追问 ${missing.followup_request}` : '首轮'
+      return failure('statement_not_found', `会议 ${meetingId}：${stage}，${context}、席位 ${missing.seat_id}、输入版本 ${missing.input_version}、attempt ${missing.id} 已回答但缺少正文。`)
     }
     stage = '生成 Markdown'
     return success({ package: data, markdown: decisionMarkdown(data) })

@@ -171,7 +171,7 @@ test('restart never bypasses edited owned files or re-enables removed integratio
   await assert.rejects(integration.refreshUserInstallation(f.input), /冲突|修改/)
   assert.deepEqual(await files(f.home), before)
   await writeFile(skill, original)
-  const removal = await integration.planUserInstallation(f.input)
+  const removal = await integration.planUserRemoval(f.input)
   await integration.removeUserInstallation(removal, { approved: true })
   await assert.rejects(integration.refreshUserInstallation(f.input), /移除|安装|owned/)
 })
@@ -216,7 +216,7 @@ test('shared-only automatic refresh ignores newly created Agent-specific roots',
 
 test('remove revalidates ownership under its single publication claim before changing authorization', async t => {
   const f = await fixture(t)
-  const plan = await integration.planUserInstallation(f.input)
+  const plan = await integration.planUserRemoval(f.input)
   const marker = join(f.home, '.agents/skills/refra/.refra-owner.json')
   const owner = JSON.parse(await readFile(marker, 'utf8'))
   const entry = await readFile(join(f.app, 'entry.json'))
@@ -234,7 +234,7 @@ test('remove revalidates ownership under its single publication claim before cha
 
 test('remove holds the publication claim before authorization and preserves edits made during authorization', async t => {
   const f = await fixture(t)
-  const plan = await integration.planUserInstallation(f.input)
+  const plan = await integration.planUserRemoval(f.input)
   const skill = join(f.home, '.agents/skills/refra/SKILL.md')
   const removed = await integration.removeUserInstallation(plan, { approved: true, async beforeRemove() {
     assert.ok(existsSync(f.claim))
@@ -257,7 +257,7 @@ test('edited owned files only block installation while publication claims also b
   await assert.rejects(integration.applyUserInstallation(dirty, { approved: true }), /冲突/)
   await assert.rejects(integration.refreshUserInstallation(f.input), /冲突/)
   await writeFile(f.claim, 'interrupted publication')
-  const blocked = await integration.planUserInstallation(f.input)
+  const blocked = await integration.planUserRemoval(f.input)
   assert.ok(blocked.removalConflicts.some(message => /占用|中断/.test(message)))
   let removalAuthorized = false
   await assert.rejects(integration.removeUserInstallation(blocked, { approved: true, async beforeRemove() { removalAuthorized = true } }), /冲突|占用/)

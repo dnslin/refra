@@ -12,6 +12,7 @@ import { deliveryName, listDeliveries, parseCommand, publishDelivery, readDelive
 import type { HostCommand, ReceiptEnvelope } from '../src/plugin/host-protocol.ts'
 import { MeetingStore, probeSQLite, success } from '../src/plugin/meeting-store.ts'
 import type { HostIdentity } from '../src/plugin/host-identity.ts'
+import { savePreparation } from './fixtures/saved-preparation.ts'
 
 const repo = resolve(import.meta.dirname, '..')
 type Completed = { code: string | number; stdout: string; stderr: string }
@@ -105,10 +106,10 @@ async function statusFixture(t: TestContext, { initialRun = true, owner = {} }: 
     runtime: { installationId: f.runtime.installationId, profileId: f.runtime.profileId },
     action: { operation: 'create', configurationRevision: 7, requestId: 'status-fixture-setup' } }
   const saved = new MeetingStore(sqlite, database, f.actor)
-  try { assert.ok(saved.apply(setup, () => saved.mutate(setup, config)).ok) } finally { saved.close() }
+  try { savePreparation(saved, config); assert.ok(saved.apply(setup, () => saved.mutate(setup)).ok) } finally { saved.close() }
   f.respond(command => {
     const store = new MeetingStore(sqlite, database, f.actor, true)
-    try { return { commandId: command.commandId, result: store.mutate(command, config) } } finally { store.close() }
+    try { return { commandId: command.commandId, result: store.mutate(command) } } finally { store.close() }
   })
   return { ...f, database }
 }

@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { planUserInstallation, applyUserInstallation, removeUserInstallation } from '../src/plugin/user-integration.ts'
+import { planUserInstallation, planUserRemoval, applyUserInstallation, removeUserInstallation } from '../src/plugin/user-integration.ts'
 import type { InstallationInput } from '../src/plugin/user-integration.ts'
 import { resolveSkillEntry, readLocalInstance } from '../src/plugin/skill-entry.ts'
 import { readApplicationRuntime } from '../src/plugin/application-runtime.ts'
@@ -164,7 +164,7 @@ test('install, repeat, upgrade, edited conflict and explicit remove preserve use
   const dirty = await planUserInstallation(f.input)
   assert.ok(dirty.conflicts.some(message => message.includes('SKILL.md')))
   await assert.rejects(applyUserInstallation(dirty, { approved: true }), /冲突/)
-  const removed = await removeUserInstallation(dirty, { approved: true })
+  const removed = await removeUserInstallation(await planUserRemoval(f.input), { approved: true })
   assert.ok(removed.preserved.includes(join(skill, 'SKILL.md')))
   assert.equal(await readFile(join(skill, 'SKILL.md'), 'utf8'), 'user edited skill')
   assert.equal(await readFile(join(skill, 'notes.txt'), 'utf8'), 'user notes')
@@ -186,7 +186,7 @@ test('a fresh caller status is required and a second instance never wins by mtim
   await assert.rejects(resolveSkillEntry(entry, async () => status('runtime-B')), /实例/)
   await assert.rejects(readLocalInstance(async () => ({ verified: true, runtimeId: 'runtime-A' })), /status/)
   await assert.rejects(readLocalInstance(async () => ({ ...status(), _meta: { runtimeId: 'runtime-B' } })), /status|实例/)
-  await removeUserInstallation(first, { approved: true })
+  await removeUserInstallation(await planUserRemoval(f.input), { approved: true })
   const restarted = await planUserInstallation({ ...f.input, queryStatus: async () => status('runtime-B') })
   assert.deepEqual(restarted.identity, first.identity)
   await applyUserInstallation(restarted, { approved: true })
@@ -220,6 +220,28 @@ test('corrupt application identity never resets and interrupted publication can 
   assert.deepEqual(await tree(f.home), corrupt)
   await writeFile(plan.runtime.metadataPath, bytes)
   assert.deepEqual((await planUserInstallation(f.input)).identity, plan.identity)
+})
+
+test('corrupt identity removal plans cannot enable the application or delete modified identity and history', async t => {
+  const f = await fixture(t)
+  const { runtime } = await applyUserInstallation(await planUserInstallation(f.input), { approved: true })
+  const history = join(runtime.installationRoot, 'installations/history.sqlite')
+  await mkdir(join(runtime.installationRoot, 'installations'))
+  await writeFile(history, 'retained history')
+  await writeFile(runtime.metadataPath, '{invalid identity')
+  const before = await tree(f.home)
+  const plan = await planUserRemoval(f.input)
+  assert.deepEqual(plan.removalConflicts, [])
+  assert.deepEqual(plan.changes.map(file => file.path).sort(), [join(runtime.installationRoot, 'entry.json'),
+    join(f.home, '.agents/skills/refra/SKILL.md'), join(f.home, '.agents/skills/refra/install.json')].sort())
+  await assert.rejects(applyUserInstallation(plan, { approved: true }), /移除计划/)
+  await assert.rejects(planUserInstallation(f.input), SyntaxError)
+  assert.deepEqual(await tree(f.home), before)
+  const removed = await removeUserInstallation(plan, { approved: true })
+  assert.ok(removed.removed.includes(join(f.home, '.agents/skills/refra/SKILL.md')))
+  assert.equal(await readFile(runtime.metadataPath, 'utf8'), '{invalid identity')
+  assert.equal(await readFile(history, 'utf8'), 'retained history')
+  await assert.rejects(readApplicationRuntime(runtime.metadataPath), SyntaxError)
 })
 
 test('apply rejects new foreign files and touched owned files after approval without overwriting them', async t => {
