@@ -16,6 +16,7 @@ import type { ReminderJob } from './reminder-bridge.ts'
 import { HostRecoveries, initHostRecoveries, recoveryObjective } from './host-recovery.ts'
 import { parseConfiguration, validRevision } from './configuration.ts'
 import type { PreparationConfiguration } from '../shared/plugin-contract.ts'
+import { sqliteFilename } from './local-paths.ts'
 
 export function success<T>(value: T): PluginResult<T> { return { contractVersion, ok: true, value } }
 export function failure(code: PluginFailureCode, message: string): PluginResult<never> {
@@ -60,7 +61,7 @@ export class MeetingStore {
   readonly #hasPreparation: boolean
 
   constructor(sqlite: SQLiteModule, path: string, scope: ProjectScope, readOnly = false) {
-    this.#db = new sqlite.DatabaseSync(path, { readOnly })
+    this.#db = new sqlite.DatabaseSync(sqliteFilename(path), { readOnly })
     this.#scope = scope
     try {
       this.#db.exec('PRAGMA busy_timeout=750;')

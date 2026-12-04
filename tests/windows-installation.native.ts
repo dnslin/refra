@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import test, { after, before } from 'node:test'
 import type { TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -20,6 +20,8 @@ import type { EntryMetadata } from '../src/plugin/skill-entry.ts'
 import { contractVersion } from '../src/shared/plugin-contract.ts'
 import type { FollowupCapability, FollowupList, PluginResult } from '../src/shared/plugin-contract.ts'
 import { getReminderRuntime } from '../src/plugin/reminder-runtime.ts'
+import { sqliteFilename } from '../src/plugin/local-paths.ts'
+import { assertApplicationIdle } from '../src/plugin/host-service.ts'
 
 assert.equal(process.platform, 'win32', 'This native suite must run on real Windows; it is not part of the POSIX suite.')
 assert.ok(process.env.REFRA_TEST_PACKAGE, 'Build the complete package before native Windows verification.')
@@ -30,7 +32,9 @@ const publicArgs = (args: string[]) => [...args, '--environment', 'local', '--js
 let temporary: string, packaged: string
 let activate: (orca: unknown, query: unknown, dependencies: unknown) => Promise<unknown>, deactivate: () => Promise<void>
 before(async () => {
-  temporary = await realpath(await mkdtemp(join(tmpdir(), 'refra-windows-')))
+  const runnerTemp = process.env.RUNNER_TEMP
+  assert.ok(runnerTemp && isAbsolute(runnerTemp), 'Native CI requires its isolated RUNNER_TEMP, not the real user Temp.')
+  temporary = await realpath(await mkdtemp(join(runnerTemp, 'refra-windows-')))
   packaged = join(temporary, "插件 package's 空格 & (原生)")
   await cp(process.env.REFRA_TEST_PACKAGE!, packaged, { recursive: true })
   assert.ok(!(await readdir(packaged)).includes('node_modules'))
@@ -38,6 +42,21 @@ before(async () => {
   activate = worker.default; deactivate = worker.deactivate
 })
 after(async () => { await deactivate?.(); if (temporary) await rm(temporary, { recursive: true, force: true }) })
+
+async function directorySnapshot(directory: string): Promise<unknown[]> {
+  const rows: unknown[] = []
+  for (const entry of (await readdir(directory, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name))) {
+    const path = join(directory, entry.name)
+    rows.push({ name: entry.name, content: entry.isDirectory() ? await directorySnapshot(path) : await readFile(path) })
+  }
+  return rows
+}
+
+async function diagnoseDatabase(t: TestContext, filename: string) {
+  const parent = dirname(filename), parentInfo = await lstat(parent)
+  t.diagnostic(JSON.stringify({ database: filename, length: filename.length, sqliteFilename: sqliteFilename(filename), parent, parentDirectory: parentInfo.isDirectory() }))
+  assert.ok(parentInfo.isDirectory(), `SQLite parent is not a directory: ${parent}`)
+}
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(temporary, 'case-')))
@@ -57,10 +76,23 @@ async function fixture(t: TestContext) {
     [publicArgs(['worktree', 'current'])]: { ok: true, result: { worktree } },
   }
   await writeFile(responsesPath, JSON.stringify(responses))
+  const system = join(root, 'isolated-windows-system')
+  const appData = join(system, 'Roaming'), localAppData = join(system, 'Local'), temp = join(system, 'Temp')
+  await Promise.all([mkdir(appData, { recursive: true }), mkdir(localAppData, { recursive: true }), mkdir(temp, { recursive: true })])
   const env: NodeJS.ProcessEnv = { Path: bin, PathExt: '.CMD;.eXe;.COM', USERPROFILE: home, SystemRoot: process.env.SystemRoot,
+    APPDATA: appData, LOCALAPPDATA: localAppData, TEMP: temp, TMP: temp,
     ORCA_CLI_COMMAND: cli, ORCA_TERMINAL_HANDLE: terminal.handle, REFRA_WINDOWS_RESPONSES: responsesPath }
+  // This exe is only CLR + the synthetic serializer, with no Refra code or install/query command.
+  // Observe its standalone initialization before asserting the product's pre-approval zero-write boundary.
+  assert.deepEqual(await directorySnapshot(home), [])
+  const baseline = await executeNative(cli, ['fixture-args', 'runtime-baseline'], { env, timeout: 3000 })
+  assert.deepEqual(JSON.parse(baseline.stdout), ['fixture-args', 'runtime-baseline'])
+  const homeBefore = await directorySnapshot(home)
+  t.diagnostic(JSON.stringify({ standaloneRuntime: cli, userProfile: home, appData, localAppData, temp,
+    runtimeCreatedPaths: await readdir(home, { recursive: true }) }))
   const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>()
   const data = new Map<string, unknown>()
+  const logs: string[] = []
   const orca = {
     grantedCapabilities: ['workspace:read', 'storage:own', 'terminal:send'],
     host: { async call(method: string) {
@@ -72,14 +104,18 @@ async function fixture(t: TestContext) {
     } },
     storage: { async get(key: string) { return data.get(key) ?? null }, async set(key: string, value: unknown) { data.set(key, structuredClone(value)) } },
     panels: { handle(name: string, handler: (input: unknown, context: unknown) => Promise<unknown>) { handlers.set(name, handler); return { dispose() { handlers.delete(name) } } }, post() {} },
-    events: { on() { return { dispose() {} } } }, log() {},
+    events: { on() { return { dispose() {} } } }, log(message: string) { logs.push(message); t.diagnostic(message) },
   }
-  // Exercise the real Windows os.homedir() lookup; restore it before another case runs.
-  const originalProfile = process.env.USERPROFILE
-  process.env.USERPROFILE = home
+  // Cover the test process too: SQLite temporary databases must not use the runner's real user Temp.
+  const systemKeys = ['USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'] as const
+  const originalSystem = systemKeys.map(key => [key, process.env[key]] as const)
+  for (const key of systemKeys) process.env[key] = env[key]!
   t.after(async () => {
-    await deactivate()
-    if (originalProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = originalProfile
+    try { await deactivate() } finally {
+      for (const [key, value] of originalSystem) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value
+      }
+    }
   })
   assert.equal(homedir(), home)
   const start = () => activate(orca, async (args: string[]) => {
@@ -96,14 +132,24 @@ async function fixture(t: TestContext) {
     const preview = await plan()
     assert.deepEqual(preview.conflicts, [])
     const result = await request<IntegrationState>('refra.integration.apply', { planId: preview.planId })
-    assert.equal(result.state, 'ready'); assert.ok(result.application)
+    assert.equal(result.state, 'ready', JSON.stringify({ result, logs })); assert.ok(result.application, JSON.stringify(result))
     return result.application
   }
-  return { root, home, project, bin, cli, env, responses, responsesPath, data, start, request, plan, install, terminal, worktree }
+  return { root, home, homeBefore, logs, project, bin, cli, env, responses, responsesPath, data, start, request, plan, install, terminal, worktree }
 }
 
 test('native Windows executable lookup honors Path/PATHEXT and preserves every argv without a shell', async t => {
   const f = await fixture(t)
+  const standaloneProfile = join(f.root, 'standalone-clr-profile')
+  await mkdir(standaloneProfile)
+  const standaloneEnv = { ...f.env, USERPROFILE: standaloneProfile,
+    APPDATA: join(standaloneProfile, 'AppData', 'Roaming'), LOCALAPPDATA: join(standaloneProfile, 'AppData', 'Local') }
+  const standalone = await executeNative(f.cli, ['fixture-args', 'no-refra-in-this-process'], { env: standaloneEnv, timeout: 3000 })
+  assert.deepEqual(JSON.parse(standalone.stdout), ['fixture-args', 'no-refra-in-this-process'])
+  t.diagnostic(JSON.stringify({ standaloneRuntimeOnly: f.cli, profile: standaloneProfile,
+    runtimeCreatedPaths: await readdir(standaloneProfile, { recursive: true }) }))
+  assert.deepEqual(await directorySnapshot(f.home), f.homeBefore)
+  assert.equal(f.data.size, 0)
   const env = { ...f.env }; delete env.ORCA_CLI_COMMAND
   assert.equal(await executable('orca', env), await realpath(f.cli))
   assert.equal(await executable(f.cli.toUpperCase().replaceAll('\\', '/'), env), await realpath(f.cli))
@@ -134,27 +180,30 @@ test('native Windows first install without HOME previews without writing and ret
   await f.start()
   assert.equal((await f.request<IntegrationState>('refra.integration.read')).state, 'approval_required')
   assert.equal((await f.request<{error:{code:string}}>('refra.configuration.read')).error.code, 'integration_required')
-  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(await directorySnapshot(f.home), f.homeBefore)
   const preview = await f.plan()
   assert.deepEqual(preview.conflicts, [])
   assert.equal(preview.files.length, 6)
   assert.ok(preview.files.every(file => !relative(f.home, file.path).startsWith('..')))
-  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(await directorySnapshot(f.home), f.homeBefore)
   assert.equal(f.data.size, 0)
   const result = await f.request<IntegrationState>('refra.integration.apply', { planId: preview.planId })
-  assert.equal(result.state, 'ready'); assert.ok(result.application)
+  assert.equal(result.state, 'ready', JSON.stringify({ result, logs: f.logs })); assert.ok(result.application, JSON.stringify(result))
   const application = result.application, identity = await readFile(application.metadataPath)
   assert.equal(application.installationRoot, join(f.home, '.local', 'state', 'orca-refra'))
   await assert.rejects(f.request('refra.integration.apply', { planId: preview.planId }), /不存在|消费/)
-  const sqlite = await probeSQLite(); assert.ok(sqlite.sqlite)
-  const scope = { root: f.project, projectId: 'repo:windows-project', workspaceId: 'windows-workspace' }
-  const dirs = await applicationDirectories(application, scope, true); assert.ok(dirs)
-  const dbPath = join(dirs.state, 'meetings.sqlite'), store = new MeetingStore(sqlite.sqlite, dbPath, scope)
+  const sqlite = await probeSQLite(); assert.ok(sqlite.sqlite, JSON.stringify(sqlite.runtime))
+  const scope = { root: f.project, projectId: 'windows-project', workspaceId: 'windows-workspace' }
+  const dirs = await applicationDirectories(application, { ...scope, projectId: 'repo:windows-project' }, true); assert.ok(dirs)
+  const dbPath = join(dirs.state, 'meetings.sqlite')
+  await diagnoseDatabase(t, dbPath)
+  const store = new MeetingStore(sqlite.sqlite, dbPath, scope)
   const configuration = { topic: 'Windows 保存的配置', constraints: '原样保留', seats: [
     { seatId: 'one', agent: 'claude', displayName: 'Claude', role: '审查' },
     { seatId: 'two', agent: 'codex', displayName: 'Codex', role: '实现' },
   ] }
-  assert.ok(store.saveConfiguration(0, configuration).ok)
+  const saved = store.saveConfiguration(0, configuration)
+  assert.ok(saved.ok, JSON.stringify(saved))
   store.close()
   const history = join(application.installationRoot, 'retained-history.txt')
   await writeFile(history, '已有历史：不迁移不删除')
@@ -184,16 +233,19 @@ test('installed Windows launcher runs help and a read-only receipt through actua
   const [node, ...prefix] = metadata.launcherArgv
   const help = await exec(node!, [...prefix, '--help'], { cwd: f.project, env: f.env, timeout: 5000 })
   assert.match(help.stdout, /configuration/)
-  const panel = await f.request<{ value: { project: unknown } }>('refra.configuration.read')
+  const panel = await f.request<PluginResult<{ project: unknown }>>('refra.configuration.read')
+  assert.ok(panel.ok, JSON.stringify({ panel, logs: f.logs }))
   const configuration = { topic: '原生入口只读配置', constraints: '不创建 Run', seats: [
     { seatId: 'one', agent: 'claude', displayName: 'Claude', role: '审查' },
     { seatId: 'two', agent: 'codex', displayName: 'Codex', role: '实现' },
   ] }
   const saved = await f.request<{ ok: boolean }>('refra.configuration.save', { project: panel.value.project, expectedRevision: 0, configuration })
-  assert.equal(saved.ok, true)
+  const savedDirs = await applicationDirectories(application, { root: f.project, projectId: 'repo:windows-project', workspaceId: 'windows-workspace' })
+  if (savedDirs) await diagnoseDatabase(t, join(savedDirs.state, 'meetings.sqlite'))
+  assert.equal(saved.ok, true, JSON.stringify({ saved, logs: f.logs, installationRoot: application.installationRoot }))
   const nativeConfiguration = await exec(node!, [...prefix, 'configuration', '--command-id', 'windows-configuration'], { cwd: f.project, env: f.env, timeout: 15_000 })
   const snapshot = JSON.parse(nativeConfiguration.stdout)
-  assert.equal(snapshot.result.ok, true)
+  assert.equal(snapshot.result.ok, true, JSON.stringify(snapshot))
   assert.equal(snapshot.result.value.state, 'configuration')
   assert.equal(snapshot.result.value.revision, 1)
   assert.deepEqual(snapshot.result.value.configuration, configuration)
@@ -230,7 +282,7 @@ for (const missing of ['node', 'cli', 'cmd-only', 'wrong-node', 'failed-status']
     assert.equal(state.state, 'unavailable'); assert.ok(state.detail)
     assert.equal((await f.request<{error:{code:string}}>('refra.configuration.read')).error.code, 'integration_unavailable')
     assert.equal(f.data.size, 0)
-    assert.deepEqual(await readdir(f.home), [])
+    assert.deepEqual(await directorySnapshot(f.home), f.homeBefore)
     assert.deepEqual(await readdir(f.project), [])
   })
 }
@@ -262,7 +314,7 @@ test('Windows project-root exclusion remains case-insensitive without creating a
   await f.start()
   await assert.rejects(f.plan(), /项目|工作区/)
   assert.equal(f.data.size, 0)
-  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(await directorySnapshot(f.home), f.homeBefore)
   assert.deepEqual(await readdir(f.project), [])
 })
 
@@ -276,7 +328,7 @@ test('Windows child-process permission refusal stays denied without running a sh
     assert.match(error.stderr, /ERR_ACCESS_DENIED|ChildProcess/)
     return true
   })
-  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(await directorySnapshot(f.home), f.homeBefore)
   assert.deepEqual(await readdir(f.project), [])
 })
 
@@ -293,10 +345,11 @@ test('Windows reminder capability stays unavailable and rejects new followups wi
   const f = await fixture(t); await f.start()
   const app = await f.install()
   assert.equal(await getReminderRuntime(pathToFileURL(join(packaged, 'worker.mjs')).href, f.env), undefined)
-  const backend = await probeSQLite(); assert.ok(backend.sqlite)
+  const backend = await probeSQLite(); assert.ok(backend.sqlite, JSON.stringify(backend.runtime))
   const scope = { root: f.project, projectId: 'windows-project', workspaceId: 'windows-workspace' }
   const dirs = await applicationDirectories(app, { ...scope, projectId: 'repo:windows-project' }, true); assert.ok(dirs)
   const filename = join(dirs.state, 'meetings.sqlite')
+  await diagnoseDatabase(t, filename)
   const initial = new MeetingStore(backend.sqlite, filename, scope)
   initial.close()
   // Retained synthetic ledger only: no create command, real Run, member process or model is invoked.
@@ -307,7 +360,7 @@ test('Windows reminder capability stays unavailable and rejects new followups wi
     ],
   } }
   const owner = { ...scope, projectId: 'repo:windows-project', handle: f.terminal.handle, incarnationId: f.terminal.incarnationId, runId: 'run_retained' }
-  const db = new backend.sqlite.DatabaseSync(filename)
+  const db = new backend.sqlite.DatabaseSync(sqliteFilename(filename))
   try {
     db.prepare('INSERT INTO meetings (id, request_id, request_payload, summary) VALUES (?,?,?,?)').run(summary.meetingId, 'retained', '[]', JSON.stringify(summary))
     db.prepare('INSERT INTO meeting_hosts VALUES (?,?)').run(summary.meetingId, JSON.stringify(owner))
@@ -323,14 +376,51 @@ test('Windows reminder capability stays unavailable and rejects new followups wi
   try { assert.deepEqual(stored.followupCapability(target), { enabled: true }, 'The retained meeting itself permits a followup; only the real runtime capability must refuse it') }
   finally { stored.close() }
   const capability = await f.request<PluginResult<FollowupCapability>>('refra.followup.capability', target)
-  assert.ok(capability.ok)
+  assert.ok(capability.ok, JSON.stringify({ capability, logs: f.logs }))
   assert.deepEqual(capability.value, { enabled: false, reason: 'reminder_unavailable' })
   const submitted = await f.request<PluginResult<unknown>>('refra.followup.submit', { ...target, requestId: 'windows-no-enqueue', question: '保留草稿，不排入永远等待的追问' })
-  assert.equal(submitted.ok, false)
+  assert.equal(submitted.ok, false, JSON.stringify(submitted))
   assert.equal(submitted.error.code, 'reminder_unavailable')
   const listed = await f.request<PluginResult<FollowupList>>('refra.followup.list', { meetingId: summary.meetingId })
-  assert.ok(listed.ok)
+  assert.ok(listed.ok, JSON.stringify({ listed, logs: f.logs }))
   assert.deepEqual(listed.value, { items: [], nextCursor: null })
   assert.deepEqual(await readdir(dirs.state), ['inbox', 'meetings.sqlite', 'receipts'])
+  assert.deepEqual(await readdir(f.project), [])
+})
+
+test('Windows SQLite opens the unchanged long application path for writes, read-only reload and installation idle checks', async t => {
+  const f = await fixture(t); await f.start()
+  const app = await f.install(), backend = await probeSQLite()
+  assert.ok(backend.sqlite, JSON.stringify(backend.runtime))
+  const scope = { root: f.project, projectId: 'windows-project', workspaceId: 'windows-workspace' }
+  const dirs = await applicationDirectories(app, { ...scope, projectId: 'repo:windows-project' }, true); assert.ok(dirs)
+  const filename = join(dirs.state, 'meetings.sqlite')
+  await diagnoseDatabase(t, filename)
+  assert.ok(filename.length > 260, `Native long-path regression requires more than MAX_PATH characters: ${filename}`)
+  const configuration = { topic: '长路径保持同一配置', constraints: '', seats: [
+    { seatId: 'one', agent: 'claude', displayName: 'Claude', role: '审查' },
+    { seatId: 'two', agent: 'codex', displayName: 'Codex', role: '实现' },
+  ] }
+  const store = new MeetingStore(backend.sqlite, filename, scope)
+  try {
+    const saved = store.saveConfiguration(0, configuration)
+    assert.ok(saved.ok, JSON.stringify(saved))
+  } finally { store.close() }
+  const before = await readFile(filename)
+  const reloaded = new MeetingStore(backend.sqlite, filename, scope, true)
+  try { assert.deepEqual(reloaded.readConfiguration(), { revision: 1, configuration }) }
+  finally { reloaded.close() }
+  await assertApplicationIdle(app, backend.sqlite)
+  assert.deepEqual(await f.install(), app)
+  assert.deepEqual(await readFile(filename), before)
+  for (const special of [':memory:', '']) {
+    const first = new MeetingStore(backend.sqlite, special, scope), second = new MeetingStore(backend.sqlite, special, scope)
+    try {
+      const saved = first.saveConfiguration(0, configuration)
+      assert.ok(saved.ok, JSON.stringify(saved))
+      assert.equal(first.readConfiguration().revision, 1)
+      assert.deepEqual(second.readConfiguration(), { revision: 0, configuration: null })
+    } finally { second.close(); first.close() }
+  }
   assert.deepEqual(await readdir(f.project), [])
 })
