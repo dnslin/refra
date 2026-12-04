@@ -17,9 +17,15 @@ pnpm build --isolated
 
 ## GitHub Actions CI
 
-`.github/workflows/ci.yml`在pull request、推送main和手动`workflow_dispatch`时运行。单个`ubuntu-24.04`任务使用package.json的Node范围与pnpm版本，以`--frozen-lockfile --ignore-scripts`安装，不发布、打标签、部署或安装插件。
+`.github/workflows/ci.yml`在pull request、推送main和手动`workflow_dispatch`时运行。`ubuntu-24.04`完整测试与`windows-2025`原生安装验证分别使用package.json的Node范围与pnpm版本，以`--frozen-lockfile --ignore-scripts`安装，不发布、打标签、部署或安装插件。
 
 CI先执行完整类型检查和浏览器加Node隔离构建，再将`REFRA_TEST_PACKAGE`指向同次输出运行完整`pnpm test`。测试入口的HOME是临时目录；包级场景另用各自的隔离HOME与合成宿主，实际运行构建后的Worker、CLI和client。Node 24自带SQLite；测试会实际打开数据库，不以跳过SQLite测试代替支持。
+
+Windows任务构建完整包，使用系统.NET Framework编译只返回合成公开响应的Orca原生exe，再运行`node --test tests/windows-installation.native.ts`。该文件不匹配POSIX完整测试的`*.test.ts`选择，直接在非Windows运行会明确失败。原生任务覆盖真实node.exe、Path/PATHEXT、无HOME的USERPROFILE解析、带空格中文路径、特殊参数、安装授权与重复安装/移除、身份和SQLite保留、安装后help及只读入口；不连接真实Orca、不创建Run或调用模型。macOS上的POSIX通过不能代替此任务通过。
+
+Windows只调用官方原生CLI，不执行cmd/bat，也不猜测Electron内部入口。[Orca 1.4.287 launcher](https://github.com/stablyai/orca/blob/v1.4.287/resources/win32/bin/orca.cmd)本身将命令交给同目录`orca.exe`；[宿主CLI路径约定](https://github.com/stablyai/orca/blob/v1.4.287/src/main/cli/launchers/orca-cli-child-path.ts)提供`ORCA_CLI_COMMAND`。缺程序或访问权限时保留错误，不绕过宿主拒绝。包无需额外运行依赖或用户node_modules。
+
+Windows提醒创建尚不可用：当前公开`terminal.create`插件API只有command字符串，没有shell/argv。`getReminderRuntime`在win32返回不可用；既有能力检查据此返回`reminder_unavailable`并拒绝新增追问，不排队、不创建POSIX提醒终端，也不通过CLI绕过插件权限。原生测试使用合成保留账本验证会议本身允许追问时仍被此真实运行能力拒绝；不调用模型。
 
 测试运行器保留Node默认的并行文件隔离，实时输出文件开始位置；整轮240秒仍未结束时列出未完成文件与测试并中止，以非零状态失败，不跳过、延长单项超时或强制当作成功。包级fixture在Worker退出或请求管道失败时拒绝未完成请求，避免原始错误变成永久等待。
 

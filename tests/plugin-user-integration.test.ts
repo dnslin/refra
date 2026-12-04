@@ -139,7 +139,7 @@ test('install, repeat, upgrade, edited conflict and explicit remove preserve use
   const movedEntry = join(movedPackage, 'plugin/skill-client.ts')
   await mkdir(join(movedPackage, 'plugin'))
   await mkdir(join(movedPackage, 'shared'))
-  for (const name of ['skill-client.ts', 'skill-entry.ts', 'host-cli-commands.ts', 'host-protocol.ts', 'configuration.ts']) {
+  for (const name of ['skill-client.ts', 'skill-entry.ts', 'host-cli-commands.ts', 'host-protocol.ts', 'configuration.ts', 'integration-resources.ts', 'native-process.ts', 'local-paths.ts']) {
     await writeFile(join(movedPackage, 'plugin', name), await readFile(join(repo, 'src/plugin', name)))
   }
   await writeFile(join(movedPackage, 'shared/plugin-contract.ts'), await readFile(join(repo, 'src/shared/plugin-contract.ts')))

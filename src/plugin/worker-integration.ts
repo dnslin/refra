@@ -11,6 +11,7 @@ import { applyUserInstallation, planUserInstallation, planUserRemoval, refreshUs
 import type { InstallationInput, InstallationPlan } from './user-integration.ts'
 import { loadIntegrationResources, queryIntegrationCli, queryIntegrationResult } from './integration-resources.ts'
 import type { SignalProcess } from './runtime-liveness.ts'
+import { processEnvironment } from './native-process.ts'
 
 const authorizationKey = 'refra.integration.authorization.v1'
 type Authorization = { version: 1; enabled: boolean; installationId: string; profileId: string }
@@ -53,8 +54,8 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     } catch (cause) { throw new Error('安装授权写入/读回结果未知；应用通道未启用。', { cause }) }
   }
   async function prepare(operation: InstallationPlan['operation'] = 'install', candidate?: InstallationPlan['identity']): Promise<Prepared> {
-    const env = { ...(dependencies.env ?? process.env) }
-    const home = dependencies.env?.HOME ?? (dependencies.homedir ?? homedir)()
+    const env = { ...processEnvironment(dependencies.env ?? process.env) }
+    const home = (dependencies.env ? env.HOME : undefined) ?? (dependencies.homedir ?? homedir)()
     if (!home || !isAbsolute(home)) throw new Error('当前用户目录必须是非空绝对路径；不会回落项目目录。')
     env.HOME = home
     const [workspaces, projects, focus] = await Promise.all([
@@ -73,7 +74,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
       resources: { clientCommand: [resources.node, resources.client], entryCommand: [resources.node, resources.launcher], skillTemplate: resources.template } }
     const plan = await (operation === 'remove' ? planUserRemoval(input) : planUserInstallation(input, candidate))
     const stamp = JSON.stringify({ resources: resources.fingerprint, focus: focus?.workspaceId ?? null,
-      environment: [home, env.PATH, env.ORCA_CLI_COMMAND, env.ORCA_DEV_REPO_ROOT, env.ORCA_USER_DATA_PATH],
+      environment: [home, env.PATH, env.PATHEXT, env.ORCA_CLI_COMMAND, env.ORCA_DEV_REPO_ROOT, env.ORCA_USER_DATA_PATH],
       roots: [input.projects, input.workspaces], authorization: await authorization(), identity: plan.identity, persistedIdentity: plan.persistedIdentity,
       runtimeId: plan.runtimeId, appPid: plan.appPid,
       targets: plan.targets.map(target => ({ directory: target.directory, files: target.files })), conflicts: plan.conflicts })

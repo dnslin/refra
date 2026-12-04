@@ -6,6 +6,7 @@ import { contractVersion } from '../shared/plugin-contract.ts'
 import type { DiscussionRef, HostAction, HostReceipt, PluginResult, ProposalWork } from '../shared/plugin-contract.ts'
 import { record, validRevision } from './configuration.ts'
 import type { LocalHostIdentity } from './host-identity.ts'
+import { samePath } from './local-paths.ts'
 
 export const commandLifetime = 30_000
 // The production Agent catalog query is bounded at 1 MiB, but IDs have no length cap.
@@ -41,7 +42,7 @@ export async function plainDirectory(path: string, create: boolean) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     }
   }
-  if (!(await lstat(path)).isDirectory() || await realpath(path) !== path) throw new Error(`不是已核验的协议目录：${path}`)
+  if (!(await lstat(path)).isDirectory() || !samePath(await realpath(path), path)) throw new Error(`不是已核验的协议目录：${path}`)
   return path
 }
 
