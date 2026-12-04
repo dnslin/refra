@@ -34,7 +34,7 @@ async function fixture(t: TestContext) {
   const cli = join(bin, 'fixture-orca'), statusFile = join(root, 'status.json'), trace = join(root, 'cli-calls.jsonl')
   const publicStatus = { ok: true, result: { target: { kind: 'local' }, app: { running: true, pid: process.pid }, runtime: { runtimeId: 'runtime-worker', appVersion: '1.4.277', reachable: true } }, _meta: { runtimeId: 'runtime-worker' } }
   await writeFile(statusFile, JSON.stringify(publicStatus))
-  await writeFile(cli, `#!${process.execPath}\nimport assert from 'node:assert/strict'; import {readFileSync,appendFileSync} from 'node:fs'; assert.deepEqual(process.argv.slice(2), ['status','--environment','local','--json']); appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({argv:process.argv.slice(2),marker:process.env.ORCA_FIXTURE_ROUTE})+'\\n'); console.log(readFileSync(process.env.FIXTURE_STATUS,'utf8'));\n`)
+  await writeFile(cli, `#!${process.execPath}\nimport assert from 'node:assert/strict'; import {readFileSync,appendFileSync} from 'node:fs'; assert.deepEqual(process.argv.slice(2), ['status','--environment','local','--json']); appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({argv:process.argv.slice(2),marker:process.env.ORCA_FIXTURE_ROUTE,home:process.env.HOME})+'\\n'); console.log(readFileSync(process.env.FIXTURE_STATUS,'utf8'));\n`)
   await chmod(cli, 0o700)
   await writeFile(join(pkg, 'worker.mjs'), '// controlled Worker package fixture\n')
   await writeFile(join(pkg, 'host-cli.mjs'), '// controlled core fixture\n')
@@ -62,7 +62,7 @@ async function fixture(t: TestContext) {
     events: { on() { return { dispose() {} } } }, log(message: string) { logs.push(message) },
   }
   const env: NodeJS.ProcessEnv = { HOME: home, PATH: bin, ORCA_CLI_COMMAND: cli, FIXTURE_STATUS: statusFile, FIXTURE_TRACE: trace, ORCA_FIXTURE_ROUTE: 'worker-routing-preserved' }
-  const deps: WorkerIntegrationDependencies = { env, workerURL: pathToFileURL(join(pkg, 'worker.mjs')).href, now: () => clock }
+  const deps: WorkerIntegrationDependencies = { env, homedir: () => home, workerURL: pathToFileURL(join(pkg, 'worker.mjs')).href, now: () => clock }
   t.after(async () => { await deactivate(); await rm(root, { recursive: true, force: true }) })
   const start = () => activate(orca as unknown as OrcaWorkerApi, async () => ({ agents: [{ id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: false }] }), deps)
   async function request<T>(name: string, input?: unknown, caller = 'installation-panel'): Promise<T> {
@@ -83,6 +83,8 @@ async function install(f: Awaited<ReturnType<typeof fixture>>) {
 
 test('unapproved Worker activation and private read never initialize identity, HOME or CLI', async t => {
   const f = await fixture(t)
+  delete f.env.HOME
+  f.deps.homedir = () => assert.fail('Unapproved activation must not resolve a user directory')
   await f.start()
   const state = await f.request<IntegrationState>(requests.read, { root: '/must-not-be-used', approved: true })
   assert.equal(state.state, 'approval_required')
@@ -91,7 +93,112 @@ test('unapproved Worker activation and private read never initialize identity, H
   assert.equal(f.data.has(identityKey), false)
   assert.equal(f.data.has(authorizationKey), false)
   assert.deepEqual(f.writes, [])
+  assert.equal((await f.request<{ error: { code: string } }>('refra.configuration.read')).error.code, 'integration_required')
   await assert.rejects(readFile(f.trace), { code: 'ENOENT' })
+})
+
+test('Worker installs without HOME using the OS user directory and keeps identity through refresh, removal and reinstall', async t => {
+  const f = await fixture(t), originalHome = process.env.HOME
+  delete f.env.HOME
+  f.env.USERPROFILE = f.home
+  const resolveHome = t.mock.fn(() => f.home)
+  f.deps.homedir = resolveHome
+  await f.start()
+  assert.equal(resolveHome.mock.callCount(), 0)
+  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'install' })
+  assert.deepEqual(plan.conflicts, [])
+  assert.ok(plan.files.every(file => file.path.startsWith(`${f.home}/`)))
+  assert.ok(plan.files.every(file => file.action === 'create'))
+  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(f.writes, [])
+  const installed = await f.request<IntegrationState>(requests.apply, { planId: plan.planId })
+  assert.equal(installed.state, 'ready')
+  assert.ok(installed.application)
+  const bytes = await readFile(installed.application.metadataPath)
+  await deactivate()
+  await f.start()
+  assert.deepEqual((await f.request<IntegrationState>(requests.read)).application, installed.application)
+  assert.deepEqual((await install(f)).application, installed.application)
+  const removal = await f.request<IntegrationPlanView>(requests.plan, { operation: 'remove' })
+  assert.deepEqual(removal.conflicts, [])
+  assert.equal((await f.request<IntegrationRemoval>(requests.remove, { planId: removal.planId })).state.state, 'disabled')
+  assert.equal((await f.request<{ error: { code: string } }>('refra.configuration.read')).error.code, 'integration_required')
+  assert.deepEqual((await install(f)).application, installed.application)
+  assert.deepEqual(await readFile(installed.application.metadataPath), bytes)
+  const trace = (await readFile(f.trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.ok(trace.every(row => row.home === f.home && row.marker === 'worker-routing-preserved'))
+  assert.ok(resolveHome.mock.callCount() > 1)
+  assert.equal(f.env.HOME, undefined)
+  assert.equal(process.env.HOME, originalHome)
+  assert.deepEqual(await readdir(f.project), [])
+})
+
+for (const issue of ['throws', 'empty', 'relative', 'missing', 'project'] as const) {
+  test(`OS user directory ${issue} fails explicitly without installation or project writes`, async t => {
+    const f = await fixture(t)
+    delete f.env.HOME
+    f.deps.homedir = () => {
+      if (issue === 'throws') throw new Error('fixture OS user directory lookup failed')
+      return issue === 'empty' ? '' : issue === 'relative' ? 'relative-home' : issue === 'project' ? f.project : join(f.root, 'missing-home')
+    }
+    await f.start()
+    await assert.rejects(f.request(requests.plan, { operation: 'install' }), issue === 'throws' ? /fixture OS user directory lookup failed/
+      : issue === 'missing' ? { code: 'ENOENT' } : issue === 'project' ? /项目|工作区/ : /用户目录.*绝对/)
+    const state = await f.request<IntegrationState>(requests.read)
+    assert.equal(state.state, 'unavailable')
+    for (const request of ['refra.configuration.read', 'refra.panel.read']) {
+      const result = await f.request<{ ok: boolean; error: { code: string; message: string } }>(request)
+      assert.equal(result.ok, false)
+      assert.equal(result.error.code, 'integration_unavailable')
+      assert.equal(result.error.message, state.detail)
+    }
+    assert.deepEqual(await readdir(f.home), [])
+    assert.deepEqual(await readdir(f.project), [])
+    assert.deepEqual(f.writes, [])
+    assert.equal(f.data.size, 0)
+    await assert.rejects(readFile(f.trace), { code: 'ENOENT' })
+  })
+}
+
+test('OS user directory changes invalidate a preview before publication', async t => {
+  const f = await fixture(t), other = join(f.root, 'other-home')
+  await mkdir(other)
+  delete f.env.HOME
+  await f.start()
+  const plan = await f.request<IntegrationPlanView>(requests.plan, { operation: 'install' })
+  f.deps.homedir = () => other
+  await assert.rejects(f.request(requests.apply, { planId: plan.planId }), /上下文|变化/)
+  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(await readdir(other), [])
+  assert.deepEqual(await readdir(f.project), [])
+  assert.deepEqual(f.writes, [])
+})
+
+test('first preview failures remain unavailable through the official Worker and integration controller', async t => {
+  const f = await fixture(t)
+  f.env.ORCA_CLI_COMMAND = join(f.root, 'no-cli')
+  await f.start()
+  const client = createRefraClient({ plugin: { request: f.request } }), ui = createInitialIntegrationState()
+  const coordinator = createIntegrationCoordinator({ state: ui, getClient: () => client, now: () => 1000,
+    notify() {}, async onInstalledReady() { assert.fail('Failed preview must not enable installation') }, onRemoved() {} })
+  const before = await client.readPanel()
+  assert.equal(before.ok, false)
+  if (before.ok) assert.fail('Unapproved Worker must not expose the application')
+  assert.equal(before.error.code, 'integration_required')
+  assert.equal(await coordinator.syncFromBusinessFailure(before.error), 'integration')
+  assert.equal(await coordinator.planInstall(), false)
+  assert.match(ui.error!.message, /找不到可执行程序/)
+  const after = await client.readPanel()
+  assert.equal(after.ok, false)
+  if (after.ok) assert.fail('Failed preview must not expose the application')
+  assert.equal(after.error.code, 'integration_unavailable')
+  assert.match(after.error.message, /找不到可执行程序/)
+  assert.equal(await coordinator.syncFromBusinessFailure(after.error), 'error')
+  assert.equal(ui.status?.state, 'unavailable')
+  assert.equal(ui.status?.detail, after.error.message)
+  assert.deepEqual(await readdir(f.home), [])
+  assert.deepEqual(await readdir(f.project), [])
+  assert.deepEqual(f.writes, [])
 })
 
 test('shared-only Worker plan ignores existing Agent directories and official root overrides', async t => {
@@ -151,7 +258,7 @@ test('Worker-generated plan applies once, persists authorization and inherits ro
   assert.deepEqual((await f.request<{value:unknown}>('refra.history.list')).value, { items: [], nextCursor: null })
   assert.deepEqual((await f.request<{value:{configuration:unknown}}>('refra.configuration.read')).value.configuration, configuration)
   const trace = (await readFile(f.trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
-  assert.ok(trace.every(row => row.marker === 'worker-routing-preserved'))
+  assert.ok(trace.every(row => row.marker === 'worker-routing-preserved' && row.home === f.home))
   await assert.rejects(f.request(requests.apply, { planId: plan.planId }), /计划|plan/i)
 })
 
@@ -176,10 +283,9 @@ for (const change of ['caller', 'expiry', 'focus', 'roots', 'resource', 'file', 
   })
 }
 
-for (const issue of ['home', 'cli', 'status', 'truncated', 'electron-node'] as const) {
+for (const issue of ['cli', 'status', 'truncated', 'electron-node'] as const) {
   test(`installation reports ${issue} unavailable without writes or a project fallback`, async t => {
     const f = await fixture(t)
-    if (issue === 'home') delete f.env.HOME
     if (issue === 'cli') f.env.ORCA_CLI_COMMAND = join(f.root, 'no-cli')
     if (issue === 'status') await writeFile(f.statusFile, JSON.stringify({ ...f.publicStatus, ok: false }))
     if (issue === 'truncated') f.setTruncated(true)
@@ -189,6 +295,9 @@ for (const issue of ['home', 'cli', 'status', 'truncated', 'electron-node'] as c
     const state = await f.request<IntegrationState>(requests.read)
     assert.equal(state.state, 'unavailable')
     assert.ok(state.detail)
+    const failure = await f.request<{ error: { code: string; message: string } }>('refra.configuration.read')
+    assert.equal(failure.error.code, 'integration_unavailable')
+    assert.equal(failure.error.message, state.detail)
     assert.deepEqual(await readdir(f.home), [])
     assert.equal(f.data.has(identityKey), false)
     assert.equal(f.data.has(authorizationKey), false)
