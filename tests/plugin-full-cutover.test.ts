@@ -7,6 +7,7 @@ import { applicationDirectories, readApplicationRuntime } from '../src/plugin/ap
 import type { DiscussionRef, DiscussionStance, HostReceipt, PluginResult, ProposalWork } from '../src/shared/plugin-contract.ts'
 import type { ReceiptEnvelope } from '../src/plugin/host-protocol.ts'
 import { disposePackage, exec, fixture, install, preparation, preparePackage, tree } from './fixtures/packaged-application.ts'
+import type { PackagedFixture } from './fixtures/packaged-application.ts'
 
 before(preparePackage)
 after(disposePackage)
@@ -43,7 +44,12 @@ function workArgs(work: ProposalWork) {
     ...candidateArgs(work.discussion ?? work.followup?.candidate), ...(work.followup ? ['--followup-request-id', work.followup.requestId, '--reference-statement-id', work.followup.referenceStatementId] : [])]
 }
 
-async function scenario(t: TestContext, seatCount = 3, callLimit = 10, concurrencyLimit = 2) {
+async function scenario(t: TestContext, seatCount = 3, callLimit = 10, concurrencyLimit = 2,
+  watchInbox: (path: string, options: { signal: AbortSignal }) => AsyncIterable<{ filename: string | null }> = watch) {
+  const controller = new AbortController()
+  let scan: Promise<void> | undefined
+  // Node runs after hooks in registration order: drain the listener before fixture(t) closes its Worker.
+  t.after(async () => { controller.abort(); await scan })
   const f = await fixture(t, true), original = await tree(f.project)
   const modelPath = join(f.home, 'model-state.json')
   await writeFile(modelPath, JSON.stringify({ run: null }))
@@ -62,14 +68,12 @@ async function scenario(t: TestContext, seatCount = 3, callLimit = 10, concurren
   const runtime = await readApplicationRuntime(application.metadataPath)
   const dirs = await applicationDirectories(runtime, { root: f.project, projectId: 'repo:fixture', workspaceId: 'fixture-workspace' }, true)
   assert.ok(dirs)
-  const controller = new AbortController()
-  const deliveries = watch(dirs.inbox, { signal: controller.signal })
-  const scan = (async () => {
+  const deliveries = watchInbox(dirs.inbox, { signal: controller.signal })
+  scan = (async () => {
     try {
       for await (const event of deliveries) if (typeof event.filename === 'string' && event.filename.endsWith('.json')) await f.request('fixture.scan')
     } catch (error) { if ((error as Error).name !== 'AbortError') throw error }
   })()
-  t.after(async () => { controller.abort(); await scan })
   let sequence = 0
   const receipts: unknown[] = []
   const call = async (args: string[], commandId = `e2e-${++sequence}`) => {
@@ -108,6 +112,64 @@ async function scenario(t: TestContext, seatCount = 3, callLimit = 10, concurren
   }
   return { ...f, application, dirs, model, changeModel, call, create, claim, launch, report, finish, seats }
 }
+
+test('complete package: listener cleanup drains before the Worker closes', { timeout: 10_000 }, async t => {
+  const hooks: Array<(context: TestContext) => unknown> = []
+  const registration = t.mock.method(t, 'after', (hook: (context: TestContext) => unknown) => { hooks.push(hook) })
+  let releaseEvent!: () => void, releaseDrain!: () => void, draining!: () => void
+  // The project's ES2022 library does not declare Promise.withResolvers.
+  const event = new Promise<void>(resolve => { releaseEvent = resolve })
+  const drain = new Promise<void>(resolve => { releaseDrain = resolve })
+  const startedDraining = new Promise<void>(resolve => { draining = resolve })
+  const controlledWatch = async function* (_path: string, { signal }: { signal: AbortSignal }) {
+    signal.addEventListener('abort', releaseEvent, { once: true })
+    try {
+      await event
+      if (!signal.aborted) yield { filename: 'queued.txt' }
+    } finally {
+      draining()
+      await drain
+    }
+  }
+  let f: Pick<PackagedFixture, 'request'>
+  try { f = await scenario(t, 2, 3, 1, controlledWatch) } finally {
+    registration.mock.restore()
+    t.after(async () => {
+      releaseEvent()
+      releaseDrain()
+      while (hooks.length) await hooks.shift()!(t)
+    })
+  }
+  const firstCleanup = hooks.shift()!(t)
+  releaseEvent()
+  try {
+    await startedDraining
+    // The real Worker must still answer while a queued listener callback is draining.
+    assert.equal((await f.request<{ callbacks: number }>('fixture.scan')).callbacks, 1)
+  } finally {
+    releaseDrain()
+    await firstCleanup
+  }
+  while (hooks.length) await hooks.shift()!(t)
+})
+
+test('complete package: failed listener setup still aborts and closes its Worker', { timeout: 10_000 }, async t => {
+  const hooks: Array<(context: TestContext) => unknown> = []
+  const registration = t.mock.method(t, 'after', (hook: (context: TestContext) => unknown) => { hooks.push(hook) })
+  let signal: AbortSignal | undefined
+  const failedWatch = (_path: string, options: { signal: AbortSignal }): never => {
+    signal = options.signal
+    throw new Error('listener setup failed')
+  }
+  try {
+    await assert.rejects(scenario(t, 2, 3, 1, failedWatch), /listener setup failed/)
+  } finally {
+    registration.mock.restore()
+    t.after(async () => { while (hooks.length) await hooks.shift()!(t) })
+  }
+  while (hooks.length) await hooks.shift()!(t)
+  assert.equal(signal?.aborted, true)
+})
 
 // All model operations below are the strict local fixture's receipts and original messages, not live Orca workers.
 test('complete package: one install -> independent proposals -> versioned dissent/consensus -> targeted followup -> new history', { timeout: 60_000 }, async t => {
