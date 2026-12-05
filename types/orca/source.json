@@ -1,5 +1,0 @@
-{
-  "version": "1.4.287",
-  "command": "orca plugin types . --json",
-  "source": "https://github.com/stablyai/orca/tree/v1.4.287/resources/plugins"
-}
