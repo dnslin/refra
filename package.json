@@ -9,10 +9,10 @@
   "scripts": {
     "dev": "node scripts/dev.ts",
     "build": "pnpm run typecheck && node scripts/build-plugin.ts",
-    "typecheck": "pnpm run plugin:types && tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "test": "node scripts/test.ts",
     "refra": "node dist/host-cli.mjs",
-    "plugin:types": "orca plugin types . --json",
+    "plugin:types": "node scripts/update-orca-types.ts",
     "plugin:test": "node scripts/test.ts plugin",
     "plugin:validate": "orca plugin validate dist --json",
     "plugin:inspect": "orca plugin inspect dist --json",

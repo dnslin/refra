@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { open, realpath } from 'node:fs/promises'
+import { lstat, open, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { samePath } from './local-paths.ts'
 
 export const integrationOwner = 'local.refra.user-integration'
 export const ownerFilename = '.refra-owner.json'
@@ -32,6 +33,14 @@ export async function readLocalInstance(query: StatusQuery): Promise<{ runtimeId
 
 /** Bounded, no-follow reads shared by the installer and the standalone skill client. */
 export async function readOwnedFile(path: string): Promise<FileSnapshot | undefined> {
+  // Windows has no O_NOFOLLOW: reject links and verify the opened file is the observed file.
+  let observed
+  if (process.platform === 'win32') {
+    try {
+      observed = await lstat(path, { bigint: true })
+      if (!observed.isFile()) throw new Error(`接入文件不能是符号链接或目录：${path}`)
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error }
+  }
   let file
   try { file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
@@ -39,6 +48,7 @@ export async function readOwnedFile(path: string): Promise<FileSnapshot | undefi
   }
   try {
     const before = await file.stat({ bigint: true })
+    if (observed && (observed.ino !== before.ino || observed.dev !== before.dev)) throw new Error(`打开期间接入文件变化：${path}`)
     if (!before.isFile() || before.size > integrationFileByteLimit) throw new Error(`不是最多 ${integrationFileByteLimit} UTF-8 字节的普通接入文件：${path}`)
     const bytes = Buffer.allocUnsafe(Number(before.size) + 1)
     let size = 0
@@ -66,13 +76,13 @@ export function parseOwner(text: string): OwnerRecord {
 }
 
 export async function resolveSkillEntry(path: string, queryStatus: StatusQuery): Promise<{ runtimeId: string; contextPath: string; clientArgv: string[] }> {
-  if (!isAbsolute(path) || resolve(path) !== path || await realpath(path) !== path) throw new Error('skill 入口需要规范绝对路径。')
+  if (!isAbsolute(path) || !samePath(resolve(path), path) || !samePath(await realpath(path), path)) throw new Error('skill 入口需要规范绝对路径。')
   const entry = await readOwnedFile(path)
   const item: unknown = entry && JSON.parse(entry.text)
   const argv = (value: unknown): value is string[] => Array.isArray(value) && value.length >= 2 && value.length <= 64
     && value.every(part => typeof part === 'string' && part.length > 0 && part.length <= 4096 && !part.includes('\0'))
   if (!object(item) || item.version !== 2 || !id(item.installationId) || !id(item.profileId) || !id(item.runtimeId) || !validProcessId(item.appPid)
-    || typeof item.contextPath !== 'string' || item.contextPath !== join(dirname(path), 'application.json')
+    || typeof item.contextPath !== 'string' || !samePath(item.contextPath, join(dirname(path), 'application.json'))
     || !argv(item.clientArgv) || !argv(item.launcherArgv) || !isAbsolute(item.clientArgv[0]!) || item.clientArgv.at(-1) !== '--application'
     || Object.keys(item).some(key => !['version', 'installationId', 'profileId', 'runtimeId', 'appPid', 'contextPath', 'clientArgv', 'launcherArgv'].includes(key))) {
     throw new Error('skill 安装元数据损坏；只支持应用上下文和 argv，不接受终端或项目身份缓存。')
@@ -83,7 +93,7 @@ export async function resolveSkillEntry(path: string, queryStatus: StatusQuery):
   const context: unknown = contextFile && JSON.parse(contextFile.text)
   if (!owner || owner.installationId !== item.installationId || owner.profileId !== item.profileId || owner.runtimeId !== item.runtimeId || owner.appPid !== item.appPid
     || owner.files['entry.json'] !== entry?.sha || owner.files['application.json'] !== contextFile?.sha
-    || !object(context) || context.version !== 1 || context.installationRoot !== dirname(path)
+    || !object(context) || context.version !== 1 || typeof context.installationRoot !== 'string' || !samePath(context.installationRoot, dirname(path))
     || context.installationId !== item.installationId || context.profileId !== item.profileId
     || Object.keys(context).some(key => !['version', 'installationRoot', 'installationId', 'profileId'].includes(key))) {
     throw new Error('应用上下文/owned 入口未完整发布或已被修改；不会回退项目协议。')

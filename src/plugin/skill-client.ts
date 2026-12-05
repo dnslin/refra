@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
-import { parseArgs, promisify } from 'node:util'
+import { parseArgs } from 'node:util'
 import { resolveSkillEntry } from './skill-entry.ts'
 import { hostOperations } from './host-cli-commands.ts'
 import { maximumDeliveryBytes } from './host-protocol.ts'
+import { queryIntegrationCli } from './integration-resources.ts'
+import { executeNative } from './native-process.ts'
 
 let commandId: string | undefined
 
@@ -16,15 +17,10 @@ async function main(args: string[]) {
   commandId = typeof ids['command-id'] === 'string' ? ids['command-id']
     : !['--help', 'help', 'receipt'].includes(operation!) ? typeof ids['request-id'] === 'string' ? ids['request-id'] : randomUUID() : undefined
   if (commandId && ids['command-id'] === undefined) extra.push('--command-id', commandId)
-  const exec = promisify(execFile)
-  const cli = process.env.ORCA_CLI_COMMAND ?? (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca')
-  const route = await resolveSkillEntry(path, async () => {
-    const { stdout } = await exec(cli, ['status', '--environment', 'local', '--json'], { env: process.env, shell: false, timeout: 2000, killSignal: 'SIGKILL', maxBuffer: maximumDeliveryBytes + 1 })
-    return JSON.parse(stdout) as unknown
-  })
+  const route = await resolveSkillEntry(path, () => queryIntegrationCli(process.env, ['status']))
   const [command, ...prefix] = route.clientArgv
   // The host CLI prints one JSON packet followed by a newline; no size-based preallocation.
-  const execution = exec(command!, [...prefix, operation!, ...extra], { env: { ...process.env, ORCA_REFRA_CONTEXT: route.contextPath }, shell: false, encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', maxBuffer: maximumDeliveryBytes + 1 })
+  const execution = executeNative(command!, [...prefix, operation!, ...extra], { env: { ...process.env, ORCA_REFRA_CONTEXT: route.contextPath }, encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', maxBuffer: maximumDeliveryBytes + 1 })
   if (operation === 'artifact' && execution.child.stdin) {
     const input = execution.child.stdin
     input.on('error', () => process.stdin.unpipe(input))

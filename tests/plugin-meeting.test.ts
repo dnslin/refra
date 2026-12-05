@@ -25,6 +25,22 @@ const original = { projectId: `repo:${repoId}`, workspaceId: 'identity:wt2:local
 const stateAction = { operation: 'status' } as const
 const bindAction = { operation: 'bind' } as const
 
+for (const filename of [':memory:', '']) {
+  test(`SQLite special filename ${filename || '(temporary)'} keeps connections independent and creates no shared file`, () => {
+    const scope = { root: tmpdir(), projectId: 'special', workspaceId: 'special-workspace' }
+    const first = new MeetingStore(sqlite, filename, scope), second = new MeetingStore(sqlite, filename, scope)
+    try {
+      const saved = first.saveConfiguration(0, { topic: '只在当前连接', constraints: '', seats: [
+        { seatId: 'one', agent: 'claude', displayName: 'Claude', role: '审查' },
+        { seatId: 'two', agent: 'codex', displayName: 'Codex', role: '实现' },
+      ] })
+      assert.ok(saved.ok, JSON.stringify(saved))
+      assert.equal(first.readConfiguration().revision, 1)
+      assert.deepEqual(second.readConfiguration(), { revision: 0, configuration: null })
+    } finally { second.close(); first.close() }
+  })
+}
+
 test('CLI repo selector resolves to the Worker registered Git repo without changing the storage scope', async t => {
   const f = await fixture(t)
   const projectId = '00000000-0000-4000-8000-000000000001'

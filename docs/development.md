@@ -11,9 +11,44 @@ pnpm test
 pnpm build --isolated
 ```
 
-类型检查先生成Orca作者类型。隔离构建输出新候选目录；针对实际目录运行 `orca plugin validate <目录> --json` 和 `orca plugin inspect <目录> --json`，不能拿旧dist代替。
+类型检查使用仓库内的Orca官方生成类型快照，不需要桌面Orca。隔离构建输出新候选目录；本机有Orca时，针对实际目录运行 `orca plugin validate <目录> --json` 和 `orca plugin inspect <目录> --json`，不能拿旧dist代替。
 
 普通build/dev会更新dist，已登记开发目录可能自动重载；纯检查使用隔离构建。`pnpm plugin:load`是真实宿主变更，必须明确批准。测试和源码清理不更新当前已安装插件。
+
+## GitHub Actions CI
+
+`.github/workflows/ci.yml`在pull request、推送main和手动`workflow_dispatch`时运行。`ubuntu-24.04`完整测试与`windows-2025`原生安装验证分别使用package.json的Node范围与pnpm版本，以`--frozen-lockfile --ignore-scripts`安装，不发布、打标签、部署或安装插件。
+
+CI先执行完整类型检查和浏览器加Node隔离构建，再将`REFRA_TEST_PACKAGE`指向同次输出运行完整`pnpm test`。测试入口的HOME是临时目录；包级场景另用各自的隔离HOME与合成宿主，实际运行构建后的Worker、CLI和client。Node 24自带SQLite；测试会实际打开数据库，不以跳过SQLite测试代替支持。
+
+Windows任务构建完整包，使用系统.NET Framework编译只返回合成公开响应的Orca原生exe，再运行`node --test tests/windows-installation.native.ts`。该文件不匹配POSIX完整测试的`*.test.ts`选择，直接在非Windows运行会明确失败。原生任务覆盖真实node.exe、Path/PATHEXT、无HOME的USERPROFILE解析、带空格中文路径、特殊参数、安装授权与重复安装/移除、身份和SQLite保留、安装后help及只读入口；不连接真实Orca、不创建Run或调用模型。macOS上的POSIX通过不能代替此任务通过。
+
+Windows只调用官方原生CLI，不执行cmd/bat，也不猜测Electron内部入口。[Orca 1.4.287 launcher](https://github.com/stablyai/orca/blob/v1.4.287/resources/win32/bin/orca.cmd)本身将命令交给同目录`orca.exe`；[宿主CLI路径约定](https://github.com/stablyai/orca/blob/v1.4.287/src/main/cli/launchers/orca-cli-child-path.ts)提供`ORCA_CLI_COMMAND`。缺程序或访问权限时保留错误，不绕过宿主拒绝。包无需额外运行依赖或用户node_modules。
+
+Windows提醒创建尚不可用：当前公开`terminal.create`插件API只有command字符串，没有shell/argv。`getReminderRuntime`在win32返回不可用；既有能力检查据此返回`reminder_unavailable`并拒绝新增追问，不排队、不创建POSIX提醒终端，也不通过CLI绕过插件权限。原生测试使用合成保留账本验证会议本身允许追问时仍被此真实运行能力拒绝；不调用模型。
+
+测试运行器保留Node默认的并行文件隔离，实时输出文件开始位置；整轮240秒仍未结束时列出未完成文件与测试并中止，以非零状态失败，不跳过、延长单项超时或强制当作成功。包级fixture在Worker退出或请求管道失败时拒绝未完成请求，避免原始错误变成永久等待。
+
+本地等价复现（Bash；先完成上方锁文件安装）：
+
+```sh
+LOG=$(mktemp)
+pnpm build --isolated > "$LOG" && cat "$LOG"
+PACKAGE=$(sed -n 's/^Orca plugin package: //p' "$LOG")
+test -n "$PACKAGE" && test -f "$PACKAGE/worker.mjs"
+TEST_HOME=$(mktemp -d)
+HOME="$TEST_HOME" REFRA_TEST_PACKAGE="$PACKAGE" pnpm test
+```
+
+只在每一步成功后继续。CI覆盖完整源码测试、类型和实际包结构；不等同于真实`orca plugin validate`、插件加载、界面验收、用户级安装或成员调用。真实宿主验收仍按当次批准另做。
+
+### Orca类型来源与更新
+
+`types/orca/`是未经手写裁剪的`orca plugin types`输出，包含全部六组作者声明及生成的tsconfig；`source.json`记录生成版本与官方源码链接，`LICENSE`保留上游许可。初始版本为Orca 1.4.287，不包含本机路径或应用身份。普通typecheck/build不会隐式更新快照。
+
+维护者在已安装目标版本Orca的本机运行`pnpm plugin:types`，从真实CLI重新生成`.orca/types`并更新快照和来源版本，然后审阅类型差异、运行`pnpm typecheck`及完整测试后提交。Linux使用`orca-ide`，也可通过`ORCA_CLI_COMMAND`指定可执行文件；此命令不启动或连接桌面宿主。
+
+官方[插件指南](https://github.com/stablyai/orca/blob/v1.4.287/skill-guides/orca-plugin-authoring.md)要求类型匹配实际Orca。[CLI文档](https://orca.dev/docs/cli/overview)说明CLI随桌面应用分发；公开的[1.4.287 server包](https://github.com/stablyai/orca/releases/tag/v1.4.287)虽有离线CLI，但该包的`plugin types`因缺少`resources/plugins/declarative/orca.d.ts`失败。因此CI不下载桌面应用或猜测npm包，使用受控快照；快照检查不证明未来宿主API兼容。
 
 ## 包结构与权限
 

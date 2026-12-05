@@ -6,6 +6,7 @@ import { record } from './configuration.ts'
 import type { LocalHostIdentity } from './host-identity.ts'
 import { isMissing, plainDirectory, validId } from './host-protocol.ts'
 import type { Directories } from './host-protocol.ts'
+import { samePath } from './local-paths.ts'
 
 export type ApplicationRuntime = {
   version: 1
@@ -21,8 +22,8 @@ function contains(root: string, target: string): boolean {
 }
 
 export async function readApplicationRuntime(filename: string | undefined): Promise<ApplicationRuntime> {
-  if (!filename || !isAbsolute(filename) || resolve(filename) !== filename) throw new Error('应用级入口缺少规范绝对 ORCA_REFRA_CONTEXT 安装元数据路径；未提交命令，不会回退项目目录。')
-  if (await realpath(filename) !== filename) throw new Error('应用级安装元数据不能经过符号链接。')
+  if (!filename || !isAbsolute(filename) || !samePath(resolve(filename), filename)) throw new Error('应用级入口缺少规范绝对 ORCA_REFRA_CONTEXT 安装元数据路径；未提交命令，不会回退项目目录。')
+  if (!samePath(await realpath(filename), filename)) throw new Error('应用级安装元数据不能经过符号链接。')
   const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   let value: Record<string, unknown> | undefined
   try {
@@ -31,7 +32,7 @@ export async function readApplicationRuntime(filename: string | undefined): Prom
     value = record(JSON.parse(await file.readFile('utf8')))
   } finally { await file.close() }
   if (value?.version !== 1 || typeof value.installationRoot !== 'string' || !isAbsolute(value.installationRoot)
-    || resolve(value.installationRoot) !== value.installationRoot || !validId(value.installationId) || !validId(value.profileId)
+    || !samePath(resolve(value.installationRoot), value.installationRoot) || !validId(value.installationId) || !validId(value.profileId)
     || Object.keys(value).some(key => !['version', 'installationRoot', 'installationId', 'profileId'].includes(key))) {
     throw new Error('应用级安装元数据需要 version=1、现存规范绝对 installationRoot、稳定 installationId 和 profileId。')
   }
@@ -47,14 +48,14 @@ export async function readInstalledApplication(root: string): Promise<Applicatio
     if (isMissing(error)) return undefined
     throw error
   }
-  if (runtime.installationRoot !== root) throw new Error(`应用身份记录的 installationRoot 与应用目录不一致：${root}`)
+  if (!samePath(runtime.installationRoot, root)) throw new Error(`应用身份记录的 installationRoot 与应用目录不一致：${root}`)
   return runtime
 }
 
 /** scope is the verified CLI selector identity, never a model-supplied root or id. */
 export async function applicationDirectories(runtime: ApplicationRuntime, scope: Pick<LocalHostIdentity, 'root' | 'projectId' | 'workspaceId'>,
   create = false): Promise<Directories | null> {
-  if (!isAbsolute(scope.root) || await realpath(scope.root) !== scope.root) throw new Error('业务项目必须是身份核验后的规范根目录。')
+  if (!isAbsolute(scope.root) || !samePath(await realpath(scope.root), scope.root)) throw new Error('业务项目必须是身份核验后的规范根目录。')
   await plainDirectory(runtime.installationRoot, false)
   const key = createHash('sha256').update(JSON.stringify(['local', scope.projectId, scope.workspaceId])).digest('hex')
   const components = ['installations', runtime.installationId, 'profiles', runtime.profileId, 'protocol-v1', 'local', key]

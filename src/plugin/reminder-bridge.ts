@@ -6,6 +6,7 @@ import { record } from './configuration.ts'
 import { identifyLocalHost, verifyHost } from './host-identity.ts'
 import type { HostIdentity, OrcaQuery } from './host-identity.ts'
 import { isMissing, validId } from './host-protocol.ts'
+import { samePath } from './local-paths.ts'
 
 const maxBytes = 64 * 1024
 export const reminderReceiptTimeout = 60_000
@@ -24,7 +25,7 @@ export function reminderDirectory(state: string, attemptId: string) {
 }
 
 async function assertDirectory(path: string) {
-  if (!(await lstat(path)).isDirectory() || await realpath(path) !== path) throw new Error('提醒目录不属于已核验的会议库。')
+  if (!(await lstat(path)).isDirectory() || !samePath(await realpath(path), path)) throw new Error('提醒目录不属于已核验的会议库。')
 }
 
 export async function reminderJSON(path: string): Promise<unknown> {

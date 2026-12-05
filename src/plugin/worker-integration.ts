@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { isAbsolute } from 'node:path'
 import type { IntegrationPlanView, IntegrationStatus } from '../shared/integration-contract.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { record } from './configuration.ts'
@@ -9,11 +11,12 @@ import { applyUserInstallation, planUserInstallation, planUserRemoval, refreshUs
 import type { InstallationInput, InstallationPlan } from './user-integration.ts'
 import { loadIntegrationResources, queryIntegrationCli, queryIntegrationResult } from './integration-resources.ts'
 import type { SignalProcess } from './runtime-liveness.ts'
+import { processEnvironment } from './native-process.ts'
 
 const authorizationKey = 'refra.integration.authorization.v1'
 type Authorization = { version: 1; enabled: boolean; installationId: string; profileId: string }
 export type IntegrationState = IntegrationStatus & { application?: ApplicationRuntime }
-export type WorkerIntegrationDependencies = { env?: NodeJS.ProcessEnv; workerURL?: string; now?: () => number; signalProcess?: SignalProcess }
+export type WorkerIntegrationDependencies = { env?: NodeJS.ProcessEnv; homedir?: () => string; workerURL?: string; now?: () => number; signalProcess?: SignalProcess }
 type Prepared = { plan: InstallationPlan; stamp: string; env: NodeJS.ProcessEnv; resources: IntegrationPlanView['resources'] }
 type Pending = Prepared & { id: string; caller: string; issuedAt: number; expiresAt: number; operation: 'install' | 'remove' }
 
@@ -51,8 +54,10 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     } catch (cause) { throw new Error('安装授权写入/读回结果未知；应用通道未启用。', { cause }) }
   }
   async function prepare(operation: InstallationPlan['operation'] = 'install', candidate?: InstallationPlan['identity']): Promise<Prepared> {
-    const env = { ...(dependencies.env ?? process.env) }
-    if (!env.HOME) throw new Error('缺少 Worker HOME；不会回落项目目录。')
+    const env = { ...processEnvironment(dependencies.env ?? process.env) }
+    const home = (dependencies.env ? env.HOME : undefined) ?? (dependencies.homedir ?? homedir)()
+    if (!home || !isAbsolute(home)) throw new Error('当前用户目录必须是非空绝对路径；不会回落项目目录。')
+    env.HOME = home
     const [workspaces, projects, focus] = await Promise.all([
       orca.host.call('workspace.list'), orca.host.call('project.list'), orca.host.call('workspace.readContext'),
     ])
@@ -62,14 +67,14 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     const resources = await loadIntegrationResources(dependencies.workerURL ?? workerURL, env)
     // These roots only exclude installation writes; they never establish business host identity.
     // workspace.list permits unnamed local folders, unlike project.list's named-host contract.
-    const input: InstallationInput = { home: env.HOME,
+    const input: InstallationInput = { home,
       projects: { roots: projects.projects.filter(row => row.hostId === 'local').map(row => row.path).sort(), truncated: false },
       workspaces: { roots: workspaces.workspaces.filter(row => row.hostId === 'local' || (row.hostId === null && row.kind === 'folder')).map(row => row.path).sort(), truncated: false },
       queryStatus: () => queryIntegrationCli(env, ['status']), signalProcess: dependencies.signalProcess,
       resources: { clientCommand: [resources.node, resources.client], entryCommand: [resources.node, resources.launcher], skillTemplate: resources.template } }
     const plan = await (operation === 'remove' ? planUserRemoval(input) : planUserInstallation(input, candidate))
     const stamp = JSON.stringify({ resources: resources.fingerprint, focus: focus?.workspaceId ?? null,
-      environment: [env.HOME, env.PATH, env.ORCA_CLI_COMMAND, env.ORCA_DEV_REPO_ROOT, env.ORCA_USER_DATA_PATH],
+      environment: [home, env.PATH, env.PATHEXT, env.ORCA_CLI_COMMAND, env.ORCA_DEV_REPO_ROOT, env.ORCA_USER_DATA_PATH],
       roots: [input.projects, input.workspaces], authorization: await authorization(), identity: plan.identity, persistedIdentity: plan.persistedIdentity,
       runtimeId: plan.runtimeId, appPid: plan.appPid,
       targets: plan.targets.map(target => ({ directory: target.directory, files: target.files })), conflicts: plan.conflicts })
@@ -175,7 +180,7 @@ export function createWorkerIntegration(orca: Pick<OrcaWorkerApi, 'host' | 'stor
     }
   }
   return { start, validate, plan: planRequest, apply, remove, read: () => state,
-    failureCode: (): 'integration_required' | 'integration_unavailable' => lastAuthorization === null || lastAuthorization?.enabled === false ? 'integration_required' : 'integration_unavailable',
+    failureCode: (): 'integration_required' | 'integration_unavailable' => state.state === 'approval_required' || state.state === 'disabled' ? 'integration_required' : 'integration_unavailable',
     application: () => active && state.state === 'ready' && lastAuthorization?.enabled === true ? state.application : undefined,
     query: (args: string[]) => { if (!applicationEnv) throw new Error('应用配置通道不可用。'); return queryIntegrationResult(applicationEnv, args) },
     dispose() { active = false; pending = undefined; unavailable(new Error('本 Worker 已停止；安装计划与应用通道不可用。')) } }

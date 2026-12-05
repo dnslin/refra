@@ -20,6 +20,7 @@ import { validQuestion } from './followups.ts'
 import { applicationDirectories } from './application-runtime.ts'
 import type { ApplicationRuntime } from './application-runtime.ts'
 import { collectDecisionPackage } from './decision-package.ts'
+import { sqliteFilename } from './local-paths.ts'
 
 export type KnownWorkspace = { id: string; projectId?: string | null; hostId: string | null; path: string }
 export type KnownProject = { id: string; hostId: string | null; path: string; kind: 'git' | 'folder' }
@@ -79,7 +80,7 @@ export async function assertApplicationIdle(application: ApplicationRuntime, sql
     if (!entry.isDirectory()) continue
     const filename = await regularDatabase(join(root, entry.name))
     try { await lstat(filename) } catch (error) { if (isMissing(error)) continue; throw error }
-    const database = new sqlite.DatabaseSync(filename, { readOnly: true })
+    const database = new sqlite.DatabaseSync(sqliteFilename(filename), { readOnly: true })
     try {
       const meeting = database.prepare('SELECT id FROM meetings WHERE closed_at IS NULL LIMIT 1').get()
       if (meeting) throw new Error(`应用仍有活动会议 ${String(meeting.id)}（${filename}）；请在原主持核对在途工作并闭会后更改安装。`)

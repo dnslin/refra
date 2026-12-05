@@ -85,10 +85,16 @@ export async function fixture(t: TestContext, manualClock = false): Promise<Pack
   const env: NodeJS.ProcessEnv = { HOME: home, PATH: bin, NODE_OPTIONS: flags.map(value => JSON.stringify(value)).join(' '), ORCA_CLI_COMMAND: cli, ORCA_TERMINAL_HANDLE: 'term_fixture-host',
     ORCA_FIXTURE_ROUTE: 'inherited-worker-route', INTEGRATION_MANUAL_SCAN: manualClock ? '1' : '0', INTEGRATION_PROJECT: project, INTEGRATION_REPO: repo, INTEGRATION_PACKAGE: packaged, INTEGRATION_STORAGE: store, INTEGRATION_STATUS: status, INTEGRATION_CALLS: calls }
   let child: ChildProcess | undefined, close: Promise<[number | null, NodeJS.Signals | null]> | undefined, stderr = '', counter = 0
-  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
+  const pending = new Map<number, { name: string; resolve(value: unknown): void; reject(error: Error): void }>()
+  function rejectPending(error: Error) {
+    for (const waiter of pending.values()) waiter.reject(new Error(`${waiter.name}: ${error.message}`))
+    pending.clear()
+  }
   async function start() {
     child = spawn(process.execPath, [driver], { cwd: project, env, stdio: ['pipe', 'pipe', 'pipe'] })
-    close = once(child, 'exit').then(([code, signal]) => [code as number | null, signal as NodeJS.Signals | null])
+    close = once(child, 'close').then(([code, signal]) => [code as number | null, signal as NodeJS.Signals | null])
+    child.once('close', (code, signal) => rejectPending(new Error(`Fixture Worker exited ${code} (${signal ?? 'no signal'}): ${stderr}`)))
+    child.stdin!.on('error', rejectPending)
     // The repository's configured TS library predates Promise.withResolvers.
     const ready = new Promise<void>((resolveReady, reject) => {
       const lines = createInterface({ input: child!.stdout! })
@@ -106,11 +112,12 @@ export async function fixture(t: TestContext, manualClock = false): Promise<Pack
     if (child?.exitCode === null) child.stdin!.end()
     if (close) assert.equal((await close)[0], 0, stderr)
   }
-  t.after(async () => { await stop(); await permissions(project, true) })
+  t.after(async () => { try { await stop() } finally { await permissions(project, true) } })
   function request<T = unknown>(name: string, input?: unknown): Promise<T> {
+    if (!child || child.exitCode !== null || child.signalCode !== null || child.stdin!.writableEnded) return Promise.reject(new Error(`Fixture Worker is not running: ${name}`))
     const id = ++counter
     return new Promise<T>((resolveValue, reject) => {
-      pending.set(id, { resolve: value => resolveValue(value as T), reject })
+      pending.set(id, { name, resolve: value => resolveValue(value as T), reject })
       child!.stdin!.write(JSON.stringify({ id, name, input }) + '\n')
     })
   }

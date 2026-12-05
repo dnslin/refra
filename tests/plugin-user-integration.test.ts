@@ -76,11 +76,11 @@ test('shared-only plan never probes Agent-specific symlink roots', async t => {
   assert.deepEqual(await tree(f.home), before)
 })
 
-test('policy rejects missing HOME, incomplete lists and every registered project overlap including aliases', async t => {
+test('policy rejects missing user directory, incomplete lists and every registered project overlap including aliases', async t => {
   const f = await fixture(t)
-  for (const override of [{ home: undefined }, { home: 'relative' }, { projects: { roots: [], truncated: true } }, { workspaces: { roots: [], truncated: true } },
+  for (const override of [{ home: '' }, { home: 'relative' }, { projects: { roots: [], truncated: true } }, { workspaces: { roots: [], truncated: true } },
     { projects: { roots: [f.root], truncated: false } }]) {
-    await assert.rejects(planUserInstallation({ ...f.input, ...override }), /HOME|完整|项目|工作区/)
+    await assert.rejects(planUserInstallation({ ...f.input, ...override }), /用户目录|完整|项目|工作区/)
   }
   const app = join(f.home, '.local', 'state', 'orca-refra')
   await mkdir(join(app, 'registered-project'), { recursive: true })
@@ -139,7 +139,7 @@ test('install, repeat, upgrade, edited conflict and explicit remove preserve use
   const movedEntry = join(movedPackage, 'plugin/skill-client.ts')
   await mkdir(join(movedPackage, 'plugin'))
   await mkdir(join(movedPackage, 'shared'))
-  for (const name of ['skill-client.ts', 'skill-entry.ts', 'host-cli-commands.ts', 'host-protocol.ts', 'configuration.ts']) {
+  for (const name of ['skill-client.ts', 'skill-entry.ts', 'host-cli-commands.ts', 'host-protocol.ts', 'configuration.ts', 'integration-resources.ts', 'native-process.ts', 'local-paths.ts']) {
     await writeFile(join(movedPackage, 'plugin', name), await readFile(join(repo, 'src/plugin', name)))
   }
   await writeFile(join(movedPackage, 'shared/plugin-contract.ts'), await readFile(join(repo, 'src/shared/plugin-contract.ts')))

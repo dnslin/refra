@@ -10,7 +10,7 @@ import { observeRuntimeProcess } from './runtime-liveness.ts'
 import type { SignalProcess } from './runtime-liveness.ts'
 
 export type InstallationInput = {
-  home: string | undefined
+  home: string
   projects: { roots: string[]; truncated: boolean }
   workspaces: { roots: string[]; truncated: boolean }
   queryStatus: StatusQuery
@@ -144,7 +144,7 @@ function same(a: FileSnapshot | undefined, b: FileSnapshot | undefined): boolean
 }
 
 async function makePlan(input: InstallationInput, candidate?: InstallationPlan['identity'], heldClaim = false, operation: InstallationPlan['operation'] = 'install'): Promise<InstallationPlan> {
-  if (!input.home || !isAbsolute(input.home)) throw new Error('缺少绝对 HOME；不回退当前项目或系统默认 HOME。')
+  if (!input.home || !isAbsolute(input.home)) throw new Error('当前用户目录必须是非空绝对路径；不会回落项目目录。')
   if (input.projects.truncated !== false || input.workspaces.truncated !== false) throw new Error('项目/工作区根列表不完整；拒绝生成写入计划。')
   const home = await realpath(input.home)
   await plainDirectory(home, false)
